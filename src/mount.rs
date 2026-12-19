@@ -538,11 +538,23 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 xattrs: Vec::new(),
             }));
         }
-        // Symlinks / special files / chunked / compressed: skipped in
-        // the rebuild path. The mkfs builder supports symlinks but we
-        // can't easily round-trip without a target; v1 of the rebuild
-        // pipeline focuses on regular-files-and-dirs which is what the
-        // overlay can mutate anyway.
+        if inode.is_symlink() {
+            let target = fs
+                .read_symlink_target(&inode)
+                .map_err(|e| anyhow!("read underlay symlink at {path}: {e}"))?;
+            let target = String::from_utf8(target).map_err(|e| {
+                anyhow!("underlay symlink at {path} has a target outside UTF-8: {e}")
+            })?;
+            return Ok(Some(Node::Symlink {
+                mode: inode.mode,
+                target,
+                meta: NodeMeta::default(),
+                xattrs: Vec::new(),
+            }));
+        }
+        // Special files / chunked / compressed: skipped in the rebuild
+        // path. v1 of the rebuild pipeline focuses on regular files,
+        // directories and symlinks.
         Ok(None)
     }
 

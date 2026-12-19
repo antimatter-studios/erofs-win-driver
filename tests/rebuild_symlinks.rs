@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::ops::Range;
 use std::sync::Arc;
 
 use erofs_win_driver::mount::rebuild_image;
@@ -171,4 +172,81 @@ fn a_rebuild_rejects_a_non_utf8_symlink_target() {
         err.contains("/link"),
         "the error names the path, got: {err}"
     );
+}
+
+/// A symlink whose target cannot be read fails the rebuild, naming the
+/// path, rather than being left out of the new image.
+#[test]
+fn a_rebuild_fails_when_a_symlink_target_cannot_be_read() {
+    // A target longer than an inline tail so it lives in its own block.
+    let target = "t".repeat(300);
+    let mut root = BTreeMap::new();
+    root.insert(
+        "long-link".to_string(),
+        symlink(&target, ROOT_LINK_MODE),
+    );
+    let img = build_image(
+        Node::Dir {
+            mode: DEFAULT_DIR_MODE,
+            entries: root,
+            meta: NodeMeta::default(),
+            xattrs: Vec::new(),
+        },
+        12,
+    )
+    .expect("build the image with a long symlink");
+    let pos = img
+        .windows(target.len())
+        .position(|w| w == target.as_bytes())
+        .expect("the long symlink target is in the image");
+    let dev = Arc::new(FailingRangeDevice {
+        bytes: img,
+        fail: pos as u64..(pos + 1) as u64,
+    });
+    let fs = Filesystem::open_with_cache(dev.clone() as Arc<dyn BlockRead>, 0)
+        .expect("open the image");
+    // The symlink's inode is readable; only its target is not.
+    let link = fs
+        .lookup_path("/long-link")
+        .expect("look up /long-link");
+    assert!(link.is_symlink());
+    let out = tempfile::NamedTempFile::new().expect("out tempfile");
+
+    let err = match rebuild_image(&fs, &Overlay::new(), out.path()) {
+        Ok(()) => panic!("a symlink whose target could not be read was dropped and the rebuild reported success"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("/long-link"),
+        "the error names the path, got: {err}"
+    );
+}
+
+struct FailingRangeDevice {
+    bytes: Vec<u8>,
+    fail: Range<u64>,
+}
+
+impl BlockRead for FailingRangeDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> fs_core::Result<()> {
+        let end = offset + buf.len() as u64;
+        if offset < self.fail.end && self.fail.start < end {
+            return Err(fs_core::Error::Io(std::io::Error::other(
+                "injected read failure",
+            )));
+        }
+        let start = offset as usize;
+        let end = start + buf.len();
+        if end > self.bytes.len() {
+            return Err(fs_core::Error::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        buf.copy_from_slice(&self.bytes[start..end]);
+        Ok(())
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.bytes.len() as u64
+    }
 }
