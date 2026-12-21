@@ -124,6 +124,10 @@ pub struct Mount {
     /// Original image path, kept for diagnostic messages.
     #[allow(dead_code)]
     image: PathBuf,
+    /// The 1-indexed partition selected when the mount was opened, or
+    /// `None` for a direct image. Rebuilding reopens this same slice.
+    #[allow(dead_code)]
+    partition: Option<usize>,
     /// Read-write overlay layered atop the read-only underlay. Cross-
     /// platform field so the overlay's behaviour can be exercised via
     /// the integration tests on macOS without WinFsp linked in.
@@ -174,10 +178,18 @@ impl Mount {
         Ok(Self {
             fs,
             image: image.to_path_buf(),
+            partition: None,
             overlay: Arc::new(Overlay::new()),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
         })
+    }
+
+    /// Reopen the same kind of slice this mount was opened on. Used by
+    /// the Windows rebuild dismount path after the host has taken the
+    /// original `Filesystem`, with `partition` captured from `Mount`.
+    pub fn reopen_for_rebuild(image: &Path, partition: Option<usize>) -> Result<Self> {
+        Self::open(image, partition)
     }
 
     /// Open the Nth partition (1-indexed) inside `image` as an EROFS
@@ -216,6 +228,7 @@ impl Mount {
         Ok(Self {
             fs,
             image: image.to_path_buf(),
+            partition: Some(n),
             overlay: Arc::new(Overlay::new()),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
@@ -1819,6 +1832,7 @@ mod winfsp_adapter {
         // it's an idempotent read-only open, and the per-mount handle
         // inside `mount` may be dropped by the host on shutdown.
         let dismount_image = mount.image.clone();
+        let dismount_partition = mount.partition;
 
         let ctx = ErofsContext::new(mount)?;
         let block_size = ctx.fs().superblock().block_size();
@@ -1886,8 +1900,9 @@ mod winfsp_adapter {
                 }
             }
             super::DismountPolicy::Rebuild(path) => {
-                // Re-open the underlay for the rebuild walk.
-                match super::Mount::open_direct(&dismount_image) {
+                // Re-open the underlay at the same partition slice for
+                // the rebuild walk.
+                match super::Mount::reopen_for_rebuild(&dismount_image, dismount_partition) {
                     Ok(reopened) => {
                         if let Err(e) = super::rebuild_image(&reopened.fs, &dismount_overlay, path)
                         {
