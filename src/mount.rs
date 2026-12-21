@@ -124,6 +124,10 @@ pub struct Mount {
     /// Original image path, kept for diagnostic messages.
     #[allow(dead_code)]
     image: PathBuf,
+    /// The 1-indexed partition selected when the mount was opened, or
+    /// `None` for a direct image. Rebuilding reopens this same slice.
+    #[allow(dead_code)]
+    partition: Option<usize>,
     /// Read-write overlay layered atop the read-only underlay. Cross-
     /// platform field so the overlay's behaviour can be exercised via
     /// the integration tests on macOS without WinFsp linked in.
@@ -174,10 +178,18 @@ impl Mount {
         Ok(Self {
             fs,
             image: image.to_path_buf(),
+            partition: None,
             overlay: Arc::new(Overlay::new()),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
         })
+    }
+
+    /// Reopen the same kind of slice this mount was opened on. Used by
+    /// the Windows rebuild dismount path after the host has taken the
+    /// original `Filesystem`, with `partition` captured from `Mount`.
+    pub fn reopen_for_rebuild(image: &Path, partition: Option<usize>) -> Result<Self> {
+        Self::open(image, partition)
     }
 
     /// Open the Nth partition (1-indexed) inside `image` as an EROFS
@@ -216,6 +228,7 @@ impl Mount {
         Ok(Self {
             fs,
             image: image.to_path_buf(),
+            partition: Some(n),
             overlay: Arc::new(Overlay::new()),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
@@ -1819,6 +1832,7 @@ mod winfsp_adapter {
         // it's an idempotent read-only open, and the per-mount handle
         // inside `mount` may be dropped by the host on shutdown.
         let dismount_image = mount.image.clone();
+        let dismount_partition = mount.partition;
 
         let ctx = ErofsContext::new(mount)?;
         let block_size = ctx.fs().superblock().block_size();
@@ -1886,8 +1900,9 @@ mod winfsp_adapter {
                 }
             }
             super::DismountPolicy::Rebuild(path) => {
-                // Re-open the underlay for the rebuild walk.
-                match super::Mount::open_direct(&dismount_image) {
+                // Re-open the underlay at the same partition slice for
+                // the rebuild walk.
+                match super::Mount::reopen_for_rebuild(&dismount_image, dismount_partition) {
                     Ok(reopened) => {
                         if let Err(e) = super::rebuild_image(&reopened.fs, &dismount_overlay, path)
                         {
@@ -1932,6 +1947,82 @@ mod tests {
         tf.write_all(bytes).expect("write");
         tf.flush().expect("flush");
         tf
+    }
+
+    /// Wrap a valid EROFS image in a single-partition MBR so mounting
+    /// through `--part 1` opens the image at a non-zero offset, the way
+    /// a whole-disk image with a filesystem inside one partition is
+    /// mounted on Windows.
+    fn build_partitioned_image(erofs: &[u8]) -> Vec<u8> {
+        const START_LBA: u64 = 64;
+        let start = (START_LBA * 512) as usize;
+        let sectors = erofs.len().div_ceil(512) as u32;
+        let mut img = vec![0u8; start + sectors as usize * 512];
+        // MBR partition entry 0 at offset 446: type 0x83 (Linux), start
+        // LBA and sector count.
+        let entry = 446;
+        img[entry + 4] = 0x83;
+        img[entry + 8..entry + 12].copy_from_slice(&(START_LBA as u32).to_le_bytes());
+        img[entry + 12..entry + 16].copy_from_slice(&sectors.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        img[start..start + erofs.len()].copy_from_slice(erofs);
+        img
+    }
+
+    #[test]
+    fn rebuild_reopens_the_mounted_partition() {
+        let partitioned = build_partitioned_image(&build_simple_image());
+        let tf = write_tempimg(&partitioned);
+        let out = tempfile::NamedTempFile::new().expect("out tempfile");
+
+        let mounted = Mount::open(tf.path(), Some(1)).expect("open partition 1");
+        mounted
+            .overlay
+            .create_file("/added.txt", b"written before rebuild\n".to_vec(), 0o100644);
+
+        // Rebuild uses the same reopen helper as the Windows dismount
+        // path, so the underlay is reopened at partition 1, not at byte
+        // zero of the partitioned image.
+        let reopened =
+            Mount::reopen_for_rebuild(tf.path(), Some(1)).expect("reopen partition 1 for rebuild");
+        rebuild_image(&reopened.fs, &mounted.overlay, out.path()).expect("rebuild image");
+
+        let rebuilt = Mount::open_direct(out.path()).expect("open rebuilt image directly");
+        assert_eq!(
+            rebuilt.read_path("/hello.txt").expect("underlay file"),
+            b"hi from erofs\n"
+        );
+        assert_eq!(
+            rebuilt.read_path("/added.txt").expect("overlay file"),
+            b"written before rebuild\n"
+        );
+    }
+
+    #[test]
+    fn rebuild_reopens_a_direct_image_unchanged() {
+        let img = build_simple_image();
+        let tf = write_tempimg(&img);
+        let out = tempfile::NamedTempFile::new().expect("out tempfile");
+
+        let mounted = Mount::open(tf.path(), None).expect("open direct");
+        mounted
+            .overlay
+            .create_file("/added.txt", b"direct rebuild\n".to_vec(), 0o100644);
+
+        let reopened =
+            Mount::reopen_for_rebuild(tf.path(), None).expect("reopen direct image for rebuild");
+        rebuild_image(&reopened.fs, &mounted.overlay, out.path()).expect("rebuild image");
+
+        let rebuilt = Mount::open_direct(out.path()).expect("open rebuilt image directly");
+        assert_eq!(
+            rebuilt.read_path("/hello.txt").expect("underlay file"),
+            b"hi from erofs\n"
+        );
+        assert_eq!(
+            rebuilt.read_path("/added.txt").expect("overlay file"),
+            b"direct rebuild\n"
+        );
     }
 
     /// Build a minimal valid EROFS image manually. Mirrors the layout
