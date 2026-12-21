@@ -734,7 +734,12 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 }
                 let name = match std::str::from_utf8(&child.name) {
                     Ok(s) => s.to_string(),
-                    Err(_) => continue,
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "list underlay directory {path}: entry name '{}' is not valid UTF-8",
+                            child.name.escape_ascii()
+                        ));
+                    }
                 };
                 let child_path = if path == "/" {
                     format!("/{name}")
