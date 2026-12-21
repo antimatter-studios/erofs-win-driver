@@ -156,12 +156,17 @@ impl Overlay {
 
     /// Look up `path` in the overlay. The WinFsp adapter calls this
     /// before consulting the underlay on every read-side callback.
+    ///
+    /// A tombstone on any ancestor hides every descendant too: deleting
+    /// `/dir` removes `/dir/child` from the underlay view even though
+    /// the underlay still carries the child.
     pub fn lookup(&self, path: &str) -> OverlayLookup {
         let key = normalize_path(path);
         let map = self.entries.read().expect("overlay lock poisoned");
         match map.get(&key) {
             Some(OverlayEntry::Deleted) => OverlayLookup::Deleted,
             Some(entry) => OverlayLookup::Hit(entry.clone()),
+            None if has_deleted_ancestor(&map, &key) => OverlayLookup::Deleted,
             None => OverlayLookup::Miss,
         }
     }
@@ -243,17 +248,19 @@ impl Overlay {
         map.insert(key, OverlayEntry::Deleted);
     }
 
-    /// Move overlay state from `from` to `to`. The caller is expected to
-    /// have already resolved the source content (whether from overlay or
-    /// underlay) — `rename` here only touches overlay state. Returns Err
-    /// if `from` is currently a tombstone (renaming a deleted thing).
+    /// Move overlay state from `from` to `to`, including every overlay
+    /// entry beneath a directory. The caller is expected to have already
+    /// resolved the source content (whether from overlay or underlay)
+    /// — `rename` here only touches overlay state. Returns Err if
+    /// `from` is currently a tombstone (renaming a deleted thing).
     ///
     /// Spec resolution: we treat rename atomically WITHIN the overlay
     /// (one write-lock acquisition for both removals + insertions).
-    /// `from` becomes Deleted (tombstone) so a subsequent lookup at the
-    /// old path doesn't accidentally fall through to the underlay's
-    /// still-present source. `to` adopts the source's content + mode +
-    /// mtime under whichever entry kind applies.
+    /// The old path and every old child become Deleted (tombstones) so
+    /// a subsequent lookup at the old path doesn't accidentally fall
+    /// through to the underlay's still-present source. `to` adopts the
+    /// source's entries under their new paths, and any existing overlay
+    /// subtree at `to` is replaced.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), &'static str> {
         let from_key = normalize_path(from);
         let to_key = normalize_path(to);
@@ -261,16 +268,46 @@ impl Overlay {
             return Ok(());
         }
         let mut map = self.entries.write().expect("overlay lock poisoned");
-        let entry = map
-            .get(&from_key)
-            .cloned()
-            .ok_or("rename: source has no overlay entry; caller must stage source first")?;
-        if entry.is_deleted() {
+        match map.get(&from_key) {
+            Some(OverlayEntry::Deleted) => return Err("rename: source is a tombstone"),
+            Some(_) => {}
+            None => {
+                return Err("rename: source has no overlay entry; caller must stage source first")
+            }
+        }
+        rename_subtree_locked(&mut map, &from_key, &to_key)?;
+        Ok(())
+    }
+
+    /// Move every overlay entry at `from` or beneath it to `to`, and
+    /// tombstone the old prefix. Unlike [`Overlay::rename`] the source
+    /// need not have an exact overlay entry: the caller (the mount's
+    /// rename path) may have resolved the source from the underlay and
+    /// staged its underlay children itself. Any existing overlay
+    /// subtree at `to` is replaced.
+    pub fn rename_tree(&self, from: &str, to: &str) -> Result<(), &'static str> {
+        let from_key = normalize_path(from);
+        let to_key = normalize_path(to);
+        if from_key == to_key {
+            return Ok(());
+        }
+        let mut map = self.entries.write().expect("overlay lock poisoned");
+        if matches!(map.get(&from_key), Some(OverlayEntry::Deleted)) {
             return Err("rename: source is a tombstone");
         }
-        map.insert(to_key, entry);
-        map.insert(from_key, OverlayEntry::Deleted);
+        rename_subtree_locked(&mut map, &from_key, &to_key)?;
         Ok(())
+    }
+
+    /// Remove every overlay entry at `path` or beneath it. Used when a
+    /// file rename replaces an existing directory at the destination:
+    /// the destination's old overlay descendants must not survive the
+    /// replacement.
+    pub fn discard_subtree(&self, path: &str) {
+        let key = normalize_path(path);
+        let mut map = self.entries.write().expect("overlay lock poisoned");
+        let prefix = child_prefix(&key);
+        map.retain(|k, _| k != &key && !k.starts_with(&prefix));
     }
 
     /// Return every overlay entry whose parent directory is `dir`.
@@ -281,11 +318,12 @@ impl Overlay {
     pub fn iter_dir(&self, dir: &str) -> Vec<(String, OverlayEntry)> {
         let dir_key = normalize_path(dir);
         let map = self.entries.read().expect("overlay lock poisoned");
-        let prefix = if dir_key == "/" {
-            String::from("/")
-        } else {
-            format!("{dir_key}/")
-        };
+        if matches!(map.get(&dir_key), Some(OverlayEntry::Deleted))
+            || has_deleted_ancestor(&map, &dir_key)
+        {
+            return Vec::new();
+        }
+        let prefix = child_prefix(&dir_key);
         let mut out = Vec::new();
         for (k, v) in map.iter() {
             if !k.starts_with(&prefix) {
@@ -294,6 +332,12 @@ impl Overlay {
             let leaf = &k[prefix.len()..];
             if leaf.is_empty() || leaf.contains('/') {
                 // Either the dir itself, or a deeper grandchild — skip.
+                continue;
+            }
+            // A tombstoned ancestor (including the directory itself)
+            // hides the entry; a tombstone directly on `k` is
+            // returned so the caller can drop an underlay name.
+            if has_deleted_ancestor(&map, k) {
                 continue;
             }
             out.push((leaf.to_string(), v.clone()));
@@ -314,6 +358,67 @@ impl Overlay {
         let map = self.entries.read().expect("overlay lock poisoned");
         map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
+}
+
+/// The prefix under which `key`'s direct children live.
+fn child_prefix(key: &str) -> String {
+    if key == "/" {
+        String::from("/")
+    } else {
+        format!("{key}/")
+    }
+}
+
+/// True if any proper ancestor of `key` carries a `Deleted` tombstone.
+fn has_deleted_ancestor(map: &BTreeMap<String, OverlayEntry>, key: &str) -> bool {
+    let mut start = 1;
+    while let Some(pos) = key[start..].find('/') {
+        let end = start + pos;
+        if matches!(map.get(&key[..end]), Some(OverlayEntry::Deleted)) {
+            return true;
+        }
+        start = end + 1;
+    }
+    false
+}
+
+/// Move every overlay entry at `from` or beneath it to `to` and leave
+/// tombstones on the old paths. Caller holds the write lock.
+fn rename_subtree_locked(
+    map: &mut BTreeMap<String, OverlayEntry>,
+    from: &str,
+    to: &str,
+) -> Result<(), &'static str> {
+    if from == "/" || to == "/" {
+        return Err("rename: cannot rename the root directory");
+    }
+    let from_prefix = child_prefix(from);
+    let to_prefix = child_prefix(to);
+    if to.starts_with(&from_prefix) || from.starts_with(&to_prefix) {
+        return Err("rename: source and destination overlap");
+    }
+
+    // Replace anything already staged at the destination.
+    map.retain(|k, _| k != to && !k.starts_with(&to_prefix));
+
+    let moved: Vec<(String, OverlayEntry)> = map
+        .iter()
+        .filter(|(k, _)| *k == from || k.starts_with(&from_prefix))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (old_key, entry) in moved {
+        let new_key = if old_key == from {
+            to.to_string()
+        } else {
+            format!("{to}/{}", &old_key[from_prefix.len()..])
+        };
+        map.insert(new_key, entry);
+        map.insert(old_key, OverlayEntry::Deleted);
+    }
+    // Even an underlay-only directory gets a root tombstone so the old
+    // path stops falling through to the underlay.
+    map.insert(from.to_string(), OverlayEntry::Deleted);
+    Ok(())
 }
 
 /// Normalise a path key: ensure leading `/`, no trailing `/`, all `.`

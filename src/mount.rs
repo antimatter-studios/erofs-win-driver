@@ -28,7 +28,7 @@ use fs_erofs::Filesystem;
 use winfsp_fs_skeleton::device::{BlockSource, FileSource};
 use winfsp_fs_skeleton::partition;
 
-use crate::overlay::{Overlay, OverlayEntry, OverlayLookup};
+use crate::overlay::{normalize_path, Overlay, OverlayEntry, OverlayLookup};
 
 /// A `BlockRead` shim that:
 ///   - Forwards every read into a `FileSource` (sector-aligned raw-disk
@@ -348,6 +348,134 @@ impl Mount {
         Ok(())
     }
 
+    /// Rename `from` to `to` through the overlay and underlay, moving
+    /// a directory's whole subtree. Mirrors the WinFsp `rename`
+    /// callback's precedence rules for tests and other cross-platform
+    /// callers, and is what the callback itself calls.
+    ///
+    /// A file moves as a created entry at the destination with a
+    /// tombstone at the source. A directory moves every visible child
+    /// recursively: underlay children are read and staged in the
+    /// overlay at the new path, existing overlay entries beneath the
+    /// source move with their parent, and the old prefix is
+    /// tombstoned. When `replace_if_exists` is true an existing
+    /// destination subtree is replaced; when false it collides with
+    /// `"already exists"`.
+    pub fn rename_path(
+        &self,
+        from: &str,
+        to: &str,
+        replace_if_exists: bool,
+    ) -> std::result::Result<(), &'static str> {
+        let from_key = normalize_path(from);
+        let to_key = normalize_path(to);
+        if from_key == "/" || to_key == "/" {
+            return Err("rename: cannot rename the root directory");
+        }
+        if from_key == to_key {
+            return Ok(());
+        }
+        let from_prefix = format!("{from_key}/");
+        let to_prefix = format!("{to_key}/");
+        if to_key.starts_with(&from_prefix) || from_key.starts_with(&to_prefix) {
+            return Err("rename: source and destination overlap");
+        }
+
+        // Resolve what the source currently is, overlay first.
+        let (content, mode, is_dir) = match self.overlay.lookup(&from_key) {
+            OverlayLookup::Hit(OverlayEntry::Created { content, mode, .. })
+            | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => {
+                (content, mode, false)
+            }
+            OverlayLookup::Hit(OverlayEntry::CreatedDir { mode, .. }) => {
+                (Vec::new(), mode, true)
+            }
+            OverlayLookup::Hit(OverlayEntry::Deleted) | OverlayLookup::Deleted => {
+                return Err("rename: source not found");
+            }
+            OverlayLookup::Miss => match self.fs.lookup_path(&from_key) {
+                Ok(inode) if inode.is_dir() => (Vec::new(), inode.mode, true),
+                Ok(inode) if inode.is_regular_file() => {
+                    let mut buf = vec![0u8; inode.size as usize];
+                    if !buf.is_empty() {
+                        self.fs
+                            .read_file(&inode, 0, &mut buf)
+                            .map_err(|_| "rename: underlay read error")?;
+                    }
+                    (buf, inode.mode, false)
+                }
+                Ok(_) => return Err("rename: unsupported source file type"),
+                Err(fs_erofs::Error::NotFound) => return Err("rename: source not found"),
+                Err(_) => return Err("rename: underlay lookup error"),
+            },
+        };
+
+        // Existence check at the destination through the merged view.
+        let dest_exists = match self.overlay.lookup(&to_key) {
+            OverlayLookup::Hit(_) => true,
+            OverlayLookup::Deleted => false,
+            OverlayLookup::Miss => self.fs.lookup_path(&to_key).is_ok(),
+        };
+        if dest_exists && !replace_if_exists {
+            return Err("rename: destination already exists");
+        }
+
+        if !is_dir {
+            if dest_exists {
+                self.overlay.discard_subtree(&to_key);
+                // Hide any underlay descendants of a replaced
+                // directory: the new root entry only shadows the
+                // root, not the underlay children beneath it.
+                tombstone_underlay_prefix(&self.fs, &self.overlay, &to_key)?;
+            }
+            self.overlay.create_file(&to_key, content, mode);
+            self.overlay.delete(&from_key);
+            return Ok(());
+        }
+
+        // Plan the underlay part of the subtree before touching the
+        // overlay, while source lookups still see the pre-rename tree.
+        let mut staged: Vec<(String, StagedNode)> = Vec::new();
+        collect_underlay_subtree(&self.fs, &self.overlay, &from_key, "", &mut staged)?;
+
+        self.overlay.rename_tree(&from_key, &to_key)?;
+        if dest_exists {
+            // After the destination overlay subtree is gone, tombstone
+            // the destination's underlay children; staging the source
+            // below overwrites these where the two trees share a name.
+            tombstone_underlay_prefix(&self.fs, &self.overlay, &to_key)?;
+        }
+        let staged_empty = staged.is_empty();
+
+        for (rel, node) in staged {
+            let dest_path = if rel.is_empty() {
+                to_key.clone()
+            } else {
+                format!("{to_key}/{rel}")
+            };
+            let old_path = if rel.is_empty() {
+                from_key.clone()
+            } else {
+                format!("{from_key}/{rel}")
+            };
+            match node {
+                StagedNode::Dir(dir_mode) => {
+                    self.overlay.create_dir(&dest_path, dir_mode);
+                }
+                StagedNode::File { content, mode: file_mode } => {
+                    self.overlay.create_file(&dest_path, content, file_mode);
+                }
+            }
+            // Explicit tombstone on every old underlay path too, so
+            // the old prefix is covered even without an ancestor walk.
+            self.overlay.delete(&old_path);
+        }
+        if staged_empty {
+            self.overlay.delete(&from_key);
+        }
+        Ok(())
+    }
+
     /// Apply the configured `DismountPolicy`. Public so the integration
     /// tests can drive it directly without going through a real WinFsp
     /// host. Always called from `run_impl` on Ctrl-C as well.
@@ -377,6 +505,108 @@ impl Mount {
     pub fn run(self, mount_point: &str) -> Result<()> {
         run_impl(self, mount_point)
     }
+}
+
+/// One node read from the underlay during a directory rename, ready to
+/// be staged in the overlay at the destination.
+enum StagedNode {
+    Dir(u16),
+    File { content: Vec<u8>, mode: u16 },
+}
+
+/// Collect the visible underlay subtree at `path` into `out` as
+/// `(relative path, node)` pairs. Overlay entries at a path are skipped
+/// because `Overlay::rename_tree` moves them as part of the rename;
+/// overlay tombstones hide the underlay there.
+fn collect_underlay_subtree(
+    fs: &Filesystem,
+    overlay: &Overlay,
+    path: &str,
+    rel: &str,
+    out: &mut Vec<(String, StagedNode)>,
+) -> std::result::Result<(), &'static str> {
+    match overlay.lookup(path) {
+        OverlayLookup::Deleted | OverlayLookup::Hit(_) => return Ok(()),
+        OverlayLookup::Miss => {}
+    }
+    let inode = match fs.lookup_path(path) {
+        Ok(inode) => inode,
+        Err(fs_erofs::Error::NotFound) => return Ok(()),
+        Err(_) => return Err("rename: underlay lookup error"),
+    };
+    if inode.is_dir() {
+        out.push((rel.to_string(), StagedNode::Dir(inode.mode)));
+        let children = fs
+            .read_dir(&inode)
+            .map_err(|_| "rename: underlay directory read error")?;
+        for child in children {
+            if child.name == b"." || child.name == b".." {
+                continue;
+            }
+            let name = match std::str::from_utf8(&child.name) {
+                Ok(name) => name,
+                Err(_) => continue,
+            };
+            let child_path = format!("{path}/{name}");
+            let child_rel = if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            };
+            collect_underlay_subtree(fs, overlay, &child_path, &child_rel, out)?;
+        }
+        return Ok(());
+    }
+    if inode.is_regular_file() {
+        let mut content = vec![0u8; inode.size as usize];
+        if !content.is_empty() {
+            fs.read_file(&inode, 0, &mut content)
+                .map_err(|_| "rename: underlay read error")?;
+        }
+        out.push((
+            rel.to_string(),
+            StagedNode::File {
+                content,
+                mode: inode.mode,
+            },
+        ));
+        return Ok(());
+    }
+    Err("rename: directory contains an unsupported special file")
+}
+
+/// Tombstone every underlay child beneath `path` so a destination
+/// directory being replaced does not leak its old underlay children
+/// through the new root entry.
+fn tombstone_underlay_prefix(
+    fs: &Filesystem,
+    overlay: &Overlay,
+    path: &str,
+) -> std::result::Result<(), &'static str> {
+    let inode = match fs.lookup_path(path) {
+        Ok(inode) => inode,
+        Err(fs_erofs::Error::NotFound) => return Ok(()),
+        Err(_) => return Err("rename: destination underlay lookup error"),
+    };
+    if !inode.is_dir() {
+        return Ok(());
+    }
+    let children = fs
+        .read_dir(&inode)
+        .map_err(|_| "rename: destination underlay directory read error")?;
+    for child in children {
+        if child.name == b"." || child.name == b".." {
+            continue;
+        }
+        let name = match std::str::from_utf8(&child.name) {
+            Ok(name) => name,
+            Err(_) => continue,
+        };
+        let child_path = format!("{path}/{name}");
+        overlay.delete(&child_path);
+        tombstone_underlay_prefix(fs, overlay, &child_path)?;
+    }
+    Ok(())
 }
 
 #[cfg(not(all(windows, feature = "mount")))]
@@ -1475,58 +1705,18 @@ mod winfsp_adapter {
             self.ensure_writable()?;
             let from = winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
             let to = winpath_to_unix(new_file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
-
-            // Resolve source content.
-            let (content, mode, is_dir) = match self.mount.overlay.lookup(&from) {
-                OverlayLookup::Hit(OverlayEntry::Created { content, mode, .. })
-                | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => {
-                    (content, mode, false)
-                }
-                OverlayLookup::Hit(OverlayEntry::CreatedDir { mode, .. }) => {
-                    (Vec::new(), mode, true)
-                }
-                // Same caveat as in read_full: `Hit(Deleted)` is
-                // type-reachable but `lookup` collapses it into the
-                // top-level `Deleted`. Either way the source is gone.
-                OverlayLookup::Hit(OverlayEntry::Deleted) | OverlayLookup::Deleted => {
-                    return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
-                }
-                OverlayLookup::Miss => {
-                    let inode = self.fs().lookup_path(&from).map_err(|e| err_to_status(e))?;
-                    if inode.is_dir() {
-                        (Vec::new(), inode.mode, true)
-                    } else if inode.is_regular_file() {
-                        let mut buf = vec![0u8; inode.size as usize];
-                        if !buf.is_empty() {
-                            self.fs()
-                                .read_file(&inode, 0, &mut buf)
-                                .map_err(|e| err_to_status(e))?;
-                        }
-                        (buf, inode.mode, false)
+            self.mount
+                .rename_path(&from, &to, replace_if_exists)
+                .map_err(|err| {
+                    let status = if err.contains("already exists") {
+                        STATUS_OBJECT_NAME_COLLISION
+                    } else if err.contains("not found") {
+                        STATUS_OBJECT_NAME_NOT_FOUND
                     } else {
-                        return Err(STATUS_INVALID_DEVICE_REQUEST.into());
-                    }
-                }
-            };
-
-            // Existence check at destination.
-            let dest_exists = match self.mount.overlay.lookup(&to) {
-                OverlayLookup::Hit(_) => true,
-                OverlayLookup::Deleted => false,
-                OverlayLookup::Miss => self.fs().lookup_path(&to).is_ok(),
-            };
-            if dest_exists && !replace_if_exists {
-                return Err(STATUS_OBJECT_NAME_COLLISION.into());
-            }
-
-            // Stage: create destination + tombstone source.
-            if is_dir {
-                self.mount.overlay.create_dir(&to, mode);
-            } else {
-                self.mount.overlay.create_file(&to, content, mode);
-            }
-            self.mount.overlay.delete(&from);
-            Ok(())
+                        STATUS_INVALID_DEVICE_REQUEST
+                    };
+                    winfsp::FspError::from(status)
+                })
         }
 
         fn set_delete(
