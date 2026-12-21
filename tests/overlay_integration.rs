@@ -21,7 +21,8 @@ use std::io::Write;
 use fs_erofs::mkfs::{build_image, Node, NodeMeta, DEFAULT_DIR_MODE, DEFAULT_FILE_MODE};
 use fs_erofs::Filesystem;
 
-use erofs_win_driver::mount::{DismountPolicy, Mount};
+use erofs_win_driver::mount::{underlay_children, DismountPolicy, Mount};
+use erofs_win_driver::overlay::OverlayLookup;
 
 /// Build a small EROFS image with:
 /// - `/hello.txt` → "hi from underlay\n"
@@ -309,4 +310,186 @@ fn dismount_rebuild_round_trip_preserves_unchanged_files() {
     let mut buf = vec![0u8; inner.size as usize];
     rebuilt.read_file(&inner, 0, &mut buf).expect("read inner");
     assert_eq!(buf, b"inner\n".to_vec());
+}
+
+
+fn build_rename_image() -> Vec<u8> {
+    fn file(data: &[u8]) -> Node {
+        Node::File {
+            mode: DEFAULT_FILE_MODE,
+            data: data.to_vec(),
+            meta: NodeMeta::default(),
+            xattrs: Vec::new(),
+        }
+    }
+    fn dir(entries: BTreeMap<String, Node>) -> Node {
+        Node::Dir {
+            mode: DEFAULT_DIR_MODE,
+            entries,
+            meta: NodeMeta::default(),
+            xattrs: Vec::new(),
+        }
+    }
+
+    let mut nested_entries = BTreeMap::new();
+    nested_entries.insert("deep.txt".into(), file(b"deep\n"));
+
+    let mut dir_entries = BTreeMap::new();
+    dir_entries.insert("inner.txt".into(), file(b"inner\n"));
+    dir_entries.insert("nested".into(), dir(nested_entries));
+
+    let mut dst_entries = BTreeMap::new();
+    dst_entries.insert("old.txt".into(), file(b"old\n"));
+
+    let mut root_entries = BTreeMap::new();
+    root_entries.insert("dir".into(), dir(dir_entries));
+    root_entries.insert("dst".into(), dir(dst_entries));
+
+    build_image(dir(root_entries), 12).expect("build_image")
+}
+
+/// Names visible in `dir` through the merged overlay + underlay surface,
+/// including only direct children.
+fn merged_names(m: &Mount, dir: &str) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    if let Ok(inode) = m.fs.lookup_path(dir) {
+        if inode.is_dir() {
+            for (name, _) in underlay_children(&m.fs, &m.overlay, &inode, dir)
+                .expect("list underlay children")
+            {
+                names.insert(name);
+            }
+        }
+    }
+    for (leaf, entry) in m.overlay.iter_dir(dir) {
+        if entry.is_deleted() {
+            names.remove(&leaf);
+        } else {
+            names.insert(leaf);
+        }
+    }
+    names.into_iter().collect()
+}
+
+#[test]
+fn rename_directory_moves_underlay_and_overlay_children() {
+    let img = build_rename_image();
+    let tf = write_tempimg(&img);
+    let m = Mount::open_direct(tf.path()).expect("open");
+
+    m.overlay
+        .create_file("/dir/created.txt", b"created\n".to_vec(), 0o100644);
+    m.overlay.create_dir("/dir/overlay_sub", 0o040755);
+    m.overlay.create_file(
+        "/dir/overlay_sub/leaf.txt",
+        b"leaf\n".to_vec(),
+        0o100644,
+    );
+
+    let before = merged_names(&m, "/dir");
+    assert_eq!(
+        before,
+        vec!["created.txt", "inner.txt", "nested", "overlay_sub"]
+    );
+
+    m.rename_path("/dir", "/newname", false)
+        .expect("rename directory");
+
+    assert_eq!(merged_names(&m, "/newname"), before);
+    assert!(merged_names(&m, "/dir").is_empty());
+    assert_eq!(
+        m.read_path("/newname/inner.txt").expect("read moved underlay child"),
+        b"inner\n"
+    );
+    assert_eq!(
+        m.read_path("/newname/nested/deep.txt").expect("read moved nested child"),
+        b"deep\n"
+    );
+    assert_eq!(
+        m.read_path("/newname/created.txt").expect("read moved overlay child"),
+        b"created\n"
+    );
+    assert_eq!(
+        m.read_path("/newname/overlay_sub/leaf.txt").expect("read moved overlay nested child"),
+        b"leaf\n"
+    );
+    assert_eq!(m.read_path("/dir/inner.txt").unwrap_err(), "not found");
+    assert_eq!(
+        m.read_path("/dir/nested/deep.txt").unwrap_err(),
+        "not found"
+    );
+    assert_eq!(m.read_path("/dir/created.txt").unwrap_err(), "not found");
+    assert!(matches!(
+        m.overlay.lookup("/dir/inner.txt"),
+        OverlayLookup::Deleted
+    ));
+}
+
+#[test]
+fn rename_directory_replaces_existing_destination_and_rebuilds_moved_subtree() {
+    let img = build_rename_image();
+    let tf = write_tempimg(&img);
+    let out_dir = tempfile::tempdir().expect("tempdir");
+    let out_path = out_dir.path().join("rebuilt.img");
+    let m = Mount::open_direct(tf.path())
+        .expect("open")
+        .with_dismount_policy(DismountPolicy::Rebuild(out_path.clone()));
+
+    m.overlay
+        .create_file("/dir/created.txt", b"created\n".to_vec(), 0o100644);
+
+    let err = m
+        .rename_path("/dir", "/dst", false)
+        .expect_err("existing destination must fail without replace_if_exists");
+    assert!(err.contains("exists"), "unexpected error: {err}");
+    assert_eq!(
+        m.read_path("/dir/inner.txt").expect("source survives collision"),
+        b"inner\n"
+    );
+    assert_eq!(
+        m.read_path("/dst/old.txt").expect("destination untouched"),
+        b"old\n"
+    );
+
+    m.rename_path("/dir", "/dst", true)
+        .expect("replace destination directory");
+
+    assert_eq!(
+        m.read_path("/dst/inner.txt").expect("moved underlay child"),
+        b"inner\n"
+    );
+    assert_eq!(
+        m.read_path("/dst/nested/deep.txt").expect("moved nested child"),
+        b"deep\n"
+    );
+    assert_eq!(
+        m.read_path("/dst/created.txt").expect("moved overlay child"),
+        b"created\n"
+    );
+    assert_eq!(m.read_path("/dst/old.txt").unwrap_err(), "not found");
+    assert_eq!(m.read_path("/dir/inner.txt").unwrap_err(), "not found");
+
+    m.apply_dismount_policy().expect("apply rebuild");
+
+    let dev = fs_core::FileDevice::open(&out_path).expect("open rebuilt");
+    use std::sync::Arc;
+    let dev: Arc<dyn fs_core::BlockRead> = Arc::new(dev);
+    let rebuilt = Filesystem::open(dev).expect("reopen rebuilt");
+
+    for (path, expected) in [
+        ("/dst/inner.txt", b"inner\n".as_slice()),
+        ("/dst/nested/deep.txt", b"deep\n".as_slice()),
+        ("/dst/created.txt", b"created\n".as_slice()),
+    ] {
+        let inode = rebuilt
+            .lookup_path(path)
+            .unwrap_or_else(|e| panic!("lookup rebuilt {path}: {e}"));
+        let mut buf = vec![0u8; inode.size as usize];
+        rebuilt
+            .read_file(&inode, 0, &mut buf)
+            .unwrap_or_else(|e| panic!("read rebuilt {path}: {e}"));
+        assert_eq!(buf, expected, "content of {path} in rebuilt image");
+    }
+    assert!(rebuilt.lookup_path("/dst/old.txt").is_err());
+    assert!(rebuilt.lookup_path("/dir/inner.txt").is_err());
 }
