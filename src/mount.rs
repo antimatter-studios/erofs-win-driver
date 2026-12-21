@@ -1934,6 +1934,82 @@ mod tests {
         tf
     }
 
+    /// Wrap a valid EROFS image in a single-partition MBR so mounting
+    /// through `--part 1` opens the image at a non-zero offset, the way
+    /// a whole-disk image with a filesystem inside one partition is
+    /// mounted on Windows.
+    fn build_partitioned_image(erofs: &[u8]) -> Vec<u8> {
+        const START_LBA: u64 = 64;
+        let start = (START_LBA * 512) as usize;
+        let sectors = erofs.len().div_ceil(512) as u32;
+        let mut img = vec![0u8; start + sectors as usize * 512];
+        // MBR partition entry 0 at offset 446: type 0x83 (Linux), start
+        // LBA and sector count.
+        let entry = 446;
+        img[entry + 4] = 0x83;
+        img[entry + 8..entry + 12].copy_from_slice(&(START_LBA as u32).to_le_bytes());
+        img[entry + 12..entry + 16].copy_from_slice(&sectors.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        img[start..start + erofs.len()].copy_from_slice(erofs);
+        img
+    }
+
+    #[test]
+    fn rebuild_reopens_the_mounted_partition() {
+        let partitioned = build_partitioned_image(&build_simple_image());
+        let tf = write_tempimg(&partitioned);
+        let out = tempfile::NamedTempFile::new().expect("out tempfile");
+
+        let mounted = Mount::open(tf.path(), Some(1)).expect("open partition 1");
+        mounted
+            .overlay
+            .create_file("/added.txt", b"written before rebuild\n".to_vec(), 0o100644);
+
+        // Rebuild uses the same reopen helper as the Windows dismount
+        // path, so the underlay is reopened at partition 1, not at byte
+        // zero of the partitioned image.
+        let reopened =
+            Mount::reopen_for_rebuild(tf.path(), Some(1)).expect("reopen partition 1 for rebuild");
+        rebuild_image(&reopened.fs, &mounted.overlay, out.path()).expect("rebuild image");
+
+        let rebuilt = Mount::open_direct(out.path()).expect("open rebuilt image directly");
+        assert_eq!(
+            rebuilt.read_path("/hello.txt").expect("underlay file"),
+            b"hi from erofs\n"
+        );
+        assert_eq!(
+            rebuilt.read_path("/added.txt").expect("overlay file"),
+            b"written before rebuild\n"
+        );
+    }
+
+    #[test]
+    fn rebuild_reopens_a_direct_image_unchanged() {
+        let img = build_simple_image();
+        let tf = write_tempimg(&img);
+        let out = tempfile::NamedTempFile::new().expect("out tempfile");
+
+        let mounted = Mount::open(tf.path(), None).expect("open direct");
+        mounted
+            .overlay
+            .create_file("/added.txt", b"direct rebuild\n".to_vec(), 0o100644);
+
+        let reopened =
+            Mount::reopen_for_rebuild(tf.path(), None).expect("reopen direct image for rebuild");
+        rebuild_image(&reopened.fs, &mounted.overlay, out.path()).expect("rebuild image");
+
+        let rebuilt = Mount::open_direct(out.path()).expect("open rebuilt image directly");
+        assert_eq!(
+            rebuilt.read_path("/hello.txt").expect("underlay file"),
+            b"hi from erofs\n"
+        );
+        assert_eq!(
+            rebuilt.read_path("/added.txt").expect("overlay file"),
+            b"direct rebuild\n"
+        );
+    }
+
     /// Build a minimal valid EROFS image manually. Mirrors the layout
     /// used by `fs_erofs::fs::tests::build_image`:
     ///   - 4 KiB blocks, root NID = 0, meta_blkaddr = 1
