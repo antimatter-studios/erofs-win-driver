@@ -877,6 +877,11 @@ pub fn underlay_children(
     dir: &fs_erofs::Inode,
     dir_path: &str,
 ) -> fs_erofs::Result<Vec<(String, fs_erofs::Inode)>> {
+    match overlay.lookup(dir_path) {
+        OverlayLookup::Deleted
+        | OverlayLookup::Hit(OverlayEntry::CreatedDir { .. }) => return Ok(Vec::new()),
+        _ => {}
+    }
     let mut pairs = Vec::new();
     for e in fs.read_dir(dir)? {
         if e.name == b"." || e.name == b".." {
