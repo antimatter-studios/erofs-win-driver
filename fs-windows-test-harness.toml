@@ -106,6 +106,12 @@ host = "host"
 command = "python3 scripts/fs-windows-test-harness/verify-sidecar.py {image_dir}/{run_id}/erofs-sidecar.json"
 expect_exit = 0
 
+[ops.erofs-failed-dismount]
+# A dismount policy that fails: `erofs mount` must exit 1, not 0.
+host = "vm"
+command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.workdir}/scripts/fs-windows-test-harness/erofs-failed-dismount.ps1' -Binary '{vm.workdir}/target/release/erofs.exe' -Image '{vm.workdir}/{scenario.image}' -Drive '{step.drive}' -WorkDir '{vm.workdir}/erofs-failed-dismount'"
+expect_exit = 0
+
 [mount]
 command    = "{binary} mount {image} --drive {drive} {extra}"
 ready_line = "erofs mounted at"
