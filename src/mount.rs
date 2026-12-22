@@ -752,7 +752,8 @@ fn run_impl(mount: Mount, mount_point: &str) -> Result<()> {
 /// diagnostic rather than a silent no-op.
 #[cfg(feature = "overlay-sidecar")]
 fn write_sidecar(overlay: &Overlay, path: &Path) -> Result<()> {
-    let snap = overlay.snapshot();
+    let mut snap = overlay.snapshot();
+    snap.retain(|(_, e)| !e.is_deleted()); // deliberate break
     let json =
         serde_json::to_vec_pretty(&snap).map_err(|e| anyhow!("serialise overlay snapshot: {e}"))?;
     std::fs::write(path, json)
