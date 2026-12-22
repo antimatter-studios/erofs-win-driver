@@ -666,23 +666,124 @@ fn write_sidecar(_overlay: &Overlay, path: &Path) -> Result<()> {
 /// inherited from the underlay's superblock so the rebuilt image keeps
 /// the same on-disk geometry.
 pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Result<()> {
-    use fs_erofs::mkfs::{build_image, Node, NodeMeta, DEFAULT_DIR_MODE, DEFAULT_FILE_MODE};
+    use fs_erofs::mkfs::{build_image_with, BuildOptions, Node, NodeMeta, XattrSpec};
+    use fs_erofs::xattr::{ns, resolve_full_name, EROFS_XATTR_LONG_PREFIX};
     use std::collections::BTreeMap;
 
-    fn build_node(fs: &Filesystem, overlay: &Overlay, path: &str) -> Result<Option<Node>> {
+    fn overlay_meta(mtime: u64) -> NodeMeta {
+        NodeMeta {
+            mtime,
+            ..NodeMeta::default()
+        }
+    }
+
+    fn inode_xattrs(
+        fs: &Filesystem,
+        inode: &fs_erofs::Inode,
+        path: &str,
+        dict: &[fs_erofs::xattr::XattrLongPrefix],
+    ) -> Result<Vec<XattrSpec>> {
+        let pairs = fs
+            .xattrs(inode)
+            .map_err(|e| anyhow!("read underlay xattrs at {path}: {e}"))?;
+        let mut specs = Vec::with_capacity(pairs.len());
+        let mut encoded_bytes: usize = 0;
+        for (full, value) in pairs {
+            // Prefer the image's custom prefix dictionary so a long-prefix
+            // xattr keeps its original encoding and resolves back to the
+            // same full name.
+            let mut spec = None;
+            for (idx, prefix) in dict.iter().enumerate() {
+                let mut full_prefix = resolve_full_name(prefix.base_index, &[]);
+                full_prefix.extend_from_slice(&prefix.infix);
+                if let Some(name) = full.strip_prefix(full_prefix.as_slice()) {
+                    spec = Some(XattrSpec::new(
+                        EROFS_XATTR_LONG_PREFIX | idx as u8,
+                        name.to_vec(),
+                        value.clone(),
+                    ));
+                    break;
+                }
+            }
+            if spec.is_none() {
+                spec = match full.as_slice() {
+                    b"system.posix_acl_access" => {
+                        Some(XattrSpec::new(ns::POSIX_ACL_ACCESS, Vec::new(), value.clone()))
+                    }
+                    b"system.posix_acl_default" => {
+                        Some(XattrSpec::new(ns::POSIX_ACL_DEFAULT, Vec::new(), value.clone()))
+                    }
+                    _ => {
+                        const PREFIXES: [(u8, &[u8]); 4] = [
+                            (ns::USER, b"user."),
+                            (ns::TRUSTED, b"trusted."),
+                            (ns::LUSTRE, b"lustre."),
+                            (ns::SECURITY, b"security."),
+                        ];
+                        PREFIXES.iter().find_map(|(index, prefix)| {
+                            full.strip_prefix(*prefix).map(|name| {
+                                XattrSpec::new(*index, name.to_vec(), value.clone())
+                            })
+                        })
+                    }
+                };
+            }
+            let Some(spec) = spec else {
+                return Err(anyhow!(
+                    "rebuild xattrs at {path}: xattr '{}' has no known namespace prefix",
+                    full.escape_ascii()
+                ));
+            };
+            if spec.name.len() > u8::MAX as usize {
+                return Err(anyhow!(
+                    "rebuild xattrs at {path}: xattr name longer than 255 bytes"
+                ));
+            }
+            if spec.value.len() > u16::MAX as usize {
+                return Err(anyhow!(
+                    "rebuild xattrs at {path}: xattr value longer than 65535 bytes"
+                ));
+            }
+            let entry_bytes = (4 + spec.name.len() + spec.value.len() + 3) & !3;
+            encoded_bytes = encoded_bytes.saturating_add(entry_bytes);
+            specs.push(spec);
+        }
+        if !specs.is_empty() && encoded_bytes / 4 + 1 > u16::MAX as usize {
+            return Err(anyhow!(
+                "rebuild xattrs at {path}: too many xattrs to represent"
+            ));
+        }
+        Ok(specs)
+    }
+
+    fn inode_meta(inode: &fs_erofs::Inode) -> NodeMeta {
+        NodeMeta {
+            uid: inode.uid,
+            gid: inode.gid,
+            mtime: inode.mtime,
+            mtime_nsec: inode.mtime_nsec,
+        }
+    }
+
+    fn build_node(
+        fs: &Filesystem,
+        overlay: &Overlay,
+        path: &str,
+        dict: &[fs_erofs::xattr::XattrLongPrefix],
+    ) -> Result<Option<Node>> {
         // Overlay precedence at the path itself.
         match overlay.lookup(path) {
             OverlayLookup::Deleted => return Ok(None),
-            OverlayLookup::Hit(OverlayEntry::Created { content, mode, .. })
-            | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => {
+            OverlayLookup::Hit(OverlayEntry::Created { content, mode, mtime })
+            | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, mtime }) => {
                 return Ok(Some(Node::File {
                     mode,
                     data: content,
-                    meta: NodeMeta::default(),
+                    meta: overlay_meta(mtime),
                     xattrs: Vec::new(),
                 }));
             }
-            OverlayLookup::Hit(OverlayEntry::CreatedDir { mode, .. }) => {
+            OverlayLookup::Hit(OverlayEntry::CreatedDir { mode, mtime }) => {
                 let mut entries: BTreeMap<String, Node> = BTreeMap::new();
                 for (leaf, _) in overlay.iter_dir(path) {
                     let child_path = if path == "/" {
@@ -690,14 +791,14 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                     } else {
                         format!("{path}/{leaf}")
                     };
-                    if let Some(node) = build_node(fs, overlay, &child_path)? {
+                    if let Some(node) = build_node(fs, overlay, &child_path, dict)? {
                         entries.insert(leaf, node);
                     }
                 }
                 return Ok(Some(Node::Dir {
                     mode,
                     entries,
-                    meta: NodeMeta::default(),
+                    meta: overlay_meta(mtime),
                     xattrs: Vec::new(),
                 }));
             }
@@ -720,6 +821,8 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             Err(e) => return Err(anyhow!("read underlay {path}: {e}")),
         };
         if inode.is_dir() {
+            let meta = inode_meta(&inode);
+            let xattrs = inode_xattrs(fs, &inode, path, dict)?;
             // Merge underlay children with overlay entries.
             let mut entries: BTreeMap<String, Node> = BTreeMap::new();
             // Underlay-listed children first; overlay tombstones drop
@@ -747,7 +850,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                     format!("{path}/{name}")
                 };
                 seen.insert(name.clone());
-                if let Some(node) = build_node(fs, overlay, &child_path)? {
+                if let Some(node) = build_node(fs, overlay, &child_path, dict)? {
                     entries.insert(name, node);
                 }
             }
@@ -762,31 +865,35 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 } else {
                     format!("{path}/{leaf}")
                 };
-                if let Some(node) = build_node(fs, overlay, &child_path)? {
+                if let Some(node) = build_node(fs, overlay, &child_path, dict)? {
                     entries.insert(leaf, node);
                 }
             }
             return Ok(Some(Node::Dir {
-                mode: DEFAULT_DIR_MODE,
+                mode: inode.mode,
                 entries,
-                meta: NodeMeta::default(),
-                xattrs: Vec::new(),
+                meta,
+                xattrs,
             }));
         }
         if inode.is_regular_file() {
+            let meta = inode_meta(&inode);
+            let xattrs = inode_xattrs(fs, &inode, path, dict)?;
             let mut buf = vec![0u8; inode.size as usize];
             if !buf.is_empty() {
                 fs.read_file(&inode, 0, &mut buf)
                     .map_err(|e| anyhow!("read underlay file at {path}: {e}"))?;
             }
             return Ok(Some(Node::File {
-                mode: DEFAULT_FILE_MODE,
+                mode: inode.mode,
                 data: buf,
-                meta: NodeMeta::default(),
-                xattrs: Vec::new(),
+                meta,
+                xattrs,
             }));
         }
         if inode.is_symlink() {
+            let meta = inode_meta(&inode);
+            let xattrs = inode_xattrs(fs, &inode, path, dict)?;
             let target = fs
                 .read_symlink_target(&inode)
                 .map_err(|e| anyhow!("read underlay symlink at {path}: {e}"))?;
@@ -796,8 +903,8 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             return Ok(Some(Node::Symlink {
                 mode: inode.mode,
                 target,
-                meta: NodeMeta::default(),
-                xattrs: Vec::new(),
+                meta,
+                xattrs,
             }));
         }
         // Special files / chunked / compressed: skipped in the rebuild
@@ -806,10 +913,19 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         Ok(None)
     }
 
-    let root = build_node(fs, overlay, "/")?
+    let dict = fs
+        .xattr_prefix_dict()
+        .map_err(|e| anyhow!("read underlay xattr prefix dictionary: {e}"))?
+        .to_vec();
+    let root = build_node(fs, overlay, "/", &dict)?
         .ok_or_else(|| anyhow!("rebuild: root path resolved to None — empty tree?"))?;
     let blkszbits = (fs.superblock().block_size().trailing_zeros()) as u8;
-    let bytes = build_image(root, blkszbits).map_err(|e| anyhow!("rebuild EROFS image: {e}"))?;
+    let options = BuildOptions {
+        xattr_prefixes: dict,
+        ..BuildOptions::default()
+    };
+    let bytes = build_image_with(root, blkszbits, options)
+        .map_err(|e| anyhow!("rebuild EROFS image: {e}"))?;
     std::fs::write(out_path, bytes)
         .with_context(|| format!("write rebuilt image to {}", out_path.display()))?;
     Ok(())
