@@ -40,7 +40,7 @@ From the repo root:
 
 ```powershell
 # 1. Build the binary with WinFsp support.
-cargo build --release --features mount
+cargo build --release --features mount,service,overlay-sidecar
 
 # 2a. x64 host: build x64 MSI + Setup.exe (default).
 installer\build.ps1 -ExePath target\release\erofs.exe

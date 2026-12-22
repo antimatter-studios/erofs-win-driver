@@ -4,7 +4,7 @@
 
 ## Test plan
 
-- [ ] `cargo build --release --features mount,service` clean on Windows host
+- [ ] `cargo build --release --features mount,service,overlay-sidecar` clean on Windows host
 - [ ] `cargo test` passes (incl. partition + probe unit tests)
 - [ ] If touching auto-mount: VHD smoke test on the dev VM (attach -> drive letter appears -> detach -> drive letter gone)
 - [ ] If touching installer: Setup.exe install + uninstall on a clean Windows VM
