@@ -907,10 +907,38 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 xattrs,
             }));
         }
-        // Special files / chunked / compressed: skipped in the rebuild
-        // path. v1 of the rebuild pipeline focuses on regular files,
-        // directories and symlinks.
-        Ok(None)
+        if inode.is_chrdev() || inode.is_blkdev() {
+            let meta = inode_meta(&inode);
+            let xattrs = inode_xattrs(fs, &inode, path, dict)?;
+            let Some((major, minor)) = inode.rdev() else {
+                return Err(anyhow!(
+                    "read underlay device at {path}: inode has no rdev"
+                ));
+            };
+            // Encode the decoded major/minor back into Linux's "new"
+            // 32-bit dev_t that mkfs stores in `i_u.rdev`.
+            let rdev = ((minor & 0xFFF00) << 12) | ((major & 0xFFF) << 8) | (minor & 0xFF);
+            return Ok(Some(Node::Device {
+                mode: inode.mode,
+                rdev,
+                meta,
+                xattrs,
+            }));
+        }
+        if inode.is_fifo() || inode.is_sock() {
+            let meta = inode_meta(&inode);
+            let xattrs = inode_xattrs(fs, &inode, path, dict)?;
+            return Ok(Some(Node::Special {
+                mode: inode.mode,
+                meta,
+                xattrs,
+            }));
+        }
+        // An inode type the rebuild cannot represent must fail naming the
+        // path instead of silently omitting the entry from the image.
+        Err(anyhow!(
+            "rebuild: underlay inode at {path} has an unsupported file type"
+        ))
     }
 
     let dict = fs
