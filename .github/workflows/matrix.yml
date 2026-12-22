@@ -204,7 +204,7 @@ jobs:
           BINDGEN_EXTRA_CLANG_ARGS: -D__AVX512F__=0 -D__AVX512BW__=0 -D__AVX512CD__=0 -D__AVX512DQ__=0 -D__AVX512VL__=0 -D__AVX512VBMI__=0 -D__AVX512VBMI2__=0
         run: |
           set -euo pipefail
-          cargo build --release --locked --features mount --target x86_64-pc-windows-gnullvm
+          cargo build --release --locked --features mount,overlay-sidecar --target x86_64-pc-windows-gnullvm
           # The ops run {vm.workdir}/target/release/erofs.exe, and the host
           # verifiers target/release/erofs -- a native build's layout.
           mkdir -p target/release
@@ -303,11 +303,10 @@ jobs:
             --no-ship 2>&1 | tee tmp/logs/matrix.log
 
       - name: every scenario with a recipe executed
-        # 7 of test-matrix.json's 8 scenarios have a recipe; the eighth is a
-        # marker for the overlay-sidecar op shape that does not exist yet.
-        # A run that executed fewer than 7 cannot pass, whatever its status.
+        # Every one of test-matrix.json's 9 scenarios has a recipe. A run
+        # that executed fewer than 9 cannot pass, whatever its status.
         shell: bash
-        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 8
+        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 9
 
       - name: ext4-win-driver goes back beside it, before it is uninstalled
         if: inputs.installer != ''

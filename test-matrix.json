@@ -1,6 +1,6 @@
 {
   "_format": "v2",
-  "_doc": "erofs-win-driver matrix. EROFS is read-only natively, so coverage focuses on host-side info/ls/cat probes plus vm-side mount + readback. RW (overlay-sidecar) scenarios are deferred: they need a sidecar emit + replay op shape not present in the shared scripts. Every scenario starts by building its image: scripts/build-fixtures.sh makes erofs-basic.img with the reference mkfs.erofs (erofs-utils) on Linux, and scripts/build-erofs-image.sh gives each scenario its own copy. Hashes are of the fixed file contents that script writes.",
+  "_doc": "erofs-win-driver matrix. EROFS is read-only natively, so coverage focuses on host-side info/ls/cat probes plus vm-side mount + readback. The read-write overlay is covered through its --scratch-sidecar dismount policy. Every scenario starts by building its image: scripts/build-fixtures.sh makes erofs-basic.img with the reference mkfs.erofs (erofs-utils) on Linux, and scripts/build-erofs-image.sh gives each scenario its own copy. Hashes are of the fixed file contents that script writes.",
   "scenarios": {
     "basic-info-volume": {
       "status": "pending",
@@ -140,10 +140,32 @@
       ]
     },
     "overlay-sidecar-marker": {
-      "status": "blocked-needs-sidecar-op-shape",
+      "status": "pending",
       "image": "erofs-basic.img",
       "_attempts": [],
-      "_notes": "Placeholder for overlay-sidecar (--scratch-sidecar) coverage. The driver's RW path is in-memory overlay only; on dismount with --scratch-sidecar=PATH it serialises overlay state to JSON. The shared scripts/win/ ops don't have a sidecar emit + replay op shape, and per inst 2's review that shape is consumer-specific (not upstream-worthy). Unblock requires writing erofs-specific powershell op-defs in this repo's scripts/win/erofs-sidecar-*.ps1 plus matching [ops.erofs-sidecar-*] entries in harness.toml. Defer until the user signals interest in RW coverage."
+      "_notes": "The --scratch-sidecar dismount policy through a real mount: create, append, delete and mkdir on the drive letter, unmount with Ctrl-C, and the JSON sidecar holds exactly those changes. The ops are this repository's own, in scripts/fs-windows-test-harness/: the harness's Invoke-WithMount kills the mount, and a killed driver never reaches its dismount policy.",
+      "recipe": [
+        {
+          "op": "build-erofs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/erofs-basic.img",
+          "dest": "{vm.workdir}/erofs-basic.img"
+        },
+        {
+          "op": "erofs-sidecar-dismount",
+          "drive": "R"
+        },
+        {
+          "op": "ship-to-host",
+          "src": "{vm.workdir}/erofs-sidecar.json",
+          "dest": "{image_dir}/{run_id}/erofs-sidecar.json"
+        },
+        {
+          "op": "erofs-sidecar-verify"
+        }
+      ]
     },
     "mount-volume-serial": {
       "status": "pending",
