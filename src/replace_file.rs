@@ -36,8 +36,8 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8], image: Option<&ImageFile>)
 /// as it was, and the new file made beside it is removed again.
 pub(crate) fn check_replaceable(path: &Path) -> io::Result<()> {
     let (path, _held) = settle(path)?;
-    replaced_permissions(&path)?;
-    let (temporary, file) = create_beside(&path)?;
+    let permissions = replaced_permissions(&path)?;
+    let (temporary, file) = create_beside(&path, permissions.is_some())?;
     drop(file);
     fs::remove_file(temporary)
 }
@@ -110,9 +110,12 @@ fn replace_with(
     may_replace: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let permissions = replaced_permissions(path)?;
-    let (temporary, mut file) = create_beside(path)?;
-    let written = write(&mut file)
-        .and_then(|()| permissions.map_or(Ok(()), |p| file.set_permissions(p)))
+    let (temporary, mut file) = create_beside(path, permissions.is_some())?;
+    // The permissions come first, so that a private file's new contents are
+    // never readable by others (#91).
+    let written = permissions
+        .map_or(Ok(()), |p| file.set_permissions(p))
+        .and_then(|()| write(&mut file))
         // On the disk before the rename, so that a crash cannot leave the
         // new name on missing bytes.
         .and_then(|()| file.sync_all());
@@ -130,16 +133,24 @@ fn replace_with(
 
 /// A new, empty file in the directory of `path`: a rename does not cross
 /// filesystems. `create_new` never opens a file or a link that exists.
-fn create_beside(path: &Path) -> io::Result<(PathBuf, File)> {
+///
+/// With `private`, only its owner can open it, until it is given other
+/// permissions: whoever opens it before that can read what is written after.
+/// Off Unix it has no effect.
+fn create_beside(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
     let mut attempt = 0u32;
     loop {
         let name = format!(".erofs-output-{}-{attempt}.tmp", std::process::id());
         let temporary = path.with_file_name(name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
+        match options.open(&temporary) {
             Ok(file) => return Ok((temporary, file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 1000 => attempt += 1,
             Err(e) => return Err(e),
@@ -197,7 +208,7 @@ mod tests {
     fn a_leftover_temporary_file_is_not_written_over() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("output");
-        let (leftover, _) = create_beside(&output).unwrap();
+        let (leftover, _) = create_beside(&output, false).unwrap();
         fs::write(&leftover, b"leftover").unwrap();
         replace_file(&output, b"new", None).unwrap();
         assert_eq!(fs::read(&output).unwrap(), b"new");
@@ -274,5 +285,28 @@ mod tests {
         .unwrap();
         assert_eq!(during.map(|m| format!("{m:o}")).as_deref(), Some("600"));
         assert_eq!(fs::read(&output).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_temporary_file_is_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, file) = create_beside(&dir.path().join("output"), true).unwrap();
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+
+    /// Only an output that replaces a file takes its mode from one.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_output_has_the_default_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (output, plain) = (dir.path().join("output"), dir.path().join("plain"));
+        replace_file(&output, b"new", None).unwrap();
+        fs::write(&plain, b"new").unwrap();
+        let mode = |path| fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(&output), mode(&plain));
     }
 }
