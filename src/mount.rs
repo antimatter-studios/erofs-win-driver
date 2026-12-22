@@ -495,20 +495,27 @@ impl Mount {
             return Err("rename: source and destination overlap");
         }
 
-        // Resolve what the source currently is, overlay first.
-        let (content, mode, is_dir) = match self.overlay.lookup(&from_key) {
-            OverlayLookup::Hit(OverlayEntry::Created { content, mode, .. })
-            | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => {
-                (content, mode, false)
+        // Resolve what the source currently is, overlay first. `origin`
+        // is where the underlay has it, for the metadata not staged here.
+        let (content, mode, is_dir, origin) = match self.overlay.lookup(&from_key) {
+            OverlayLookup::Hit(OverlayEntry::Created {
+                content,
+                mode,
+                origin,
+                ..
+            }) => (content, mode, false, origin),
+            OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => {
+                (content, mode, false, Some(from_key.clone()))
             }
+            // `rename_tree` moves a directory's own entry, origin included.
             OverlayLookup::Hit(OverlayEntry::CreatedDir { mode, .. }) => {
-                (Vec::new(), mode, true)
+                (Vec::new(), mode, true, None)
             }
             OverlayLookup::Hit(OverlayEntry::Deleted) | OverlayLookup::Deleted => {
                 return Err("rename: source not found");
             }
             OverlayLookup::Miss => match self.fs.lookup_path(&from_key) {
-                Ok(inode) if inode.is_dir() => (Vec::new(), inode.mode, true),
+                Ok(inode) if inode.is_dir() => (Vec::new(), inode.mode, true, None),
                 Ok(inode) if inode.is_regular_file() => {
                     let mut buf = vec![0u8; inode.size as usize];
                     if !buf.is_empty() {
@@ -516,7 +523,7 @@ impl Mount {
                             .read_file(&inode, 0, &mut buf)
                             .map_err(|_| "rename: underlay read error")?;
                     }
-                    (buf, inode.mode, false)
+                    (buf, inode.mode, false, Some(from_key.clone()))
                 }
                 Ok(_) => return Err("rename: unsupported source file type"),
                 Err(fs_erofs::Error::NotFound) => return Err("rename: source not found"),
@@ -542,7 +549,7 @@ impl Mount {
                 // root, not the underlay children beneath it.
                 tombstone_underlay_prefix(&self.fs, &self.overlay, &to_key)?;
             }
-            self.overlay.create_file(&to_key, content, mode);
+            self.overlay.stage_file(&to_key, content, mode, origin);
             self.overlay.delete(&from_key);
             return Ok(());
         }
@@ -574,10 +581,16 @@ impl Mount {
             };
             match node {
                 StagedNode::Dir(dir_mode) => {
-                    self.overlay.create_dir(&dest_path, dir_mode);
+                    self.overlay
+                        .stage_dir(&dest_path, dir_mode, Some(old_path.clone()));
                 }
                 StagedNode::File { content, mode: file_mode } => {
-                    self.overlay.create_file(&dest_path, content, file_mode);
+                    self.overlay.stage_file(
+                        &dest_path,
+                        content,
+                        file_mode,
+                        Some(old_path.clone()),
+                    );
                 }
             }
             // Explicit tombstone on every old underlay path too, so
@@ -883,13 +896,6 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
     use fs_erofs::xattr::{ns, resolve_full_name, EROFS_XATTR_LONG_PREFIX};
     use std::collections::BTreeMap;
 
-    fn overlay_meta(mtime: u64) -> NodeMeta {
-        NodeMeta {
-            mtime,
-            ..NodeMeta::default()
-        }
-    }
-
     fn inode_xattrs(
         fs: &Filesystem,
         inode: &fs_erofs::Inode,
@@ -978,6 +984,37 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         }
     }
 
+    /// The metadata of a node the overlay holds. Only its content, mode
+    /// and mtime were staged: the rest is still the inode's at `origin`,
+    /// its path in the underlay. A node that never had one gets defaults.
+    fn staged_meta(
+        fs: &Filesystem,
+        origin: Option<&str>,
+        is_dir: bool,
+        mtime: u64,
+        dict: &[fs_erofs::xattr::XattrLongPrefix],
+    ) -> Result<(NodeMeta, Vec<XattrSpec>)> {
+        let defaults = NodeMeta {
+            mtime,
+            ..NodeMeta::default()
+        };
+        let Some(origin) = origin else {
+            return Ok((defaults, Vec::new()));
+        };
+        match fs.lookup_path(origin) {
+            Ok(inode) if inode.is_dir() == is_dir && (is_dir || inode.is_regular_file()) => Ok((
+                NodeMeta {
+                    mtime,
+                    mtime_nsec: 0,
+                    ..inode_meta(&inode)
+                },
+                inode_xattrs(fs, &inode, origin, dict)?,
+            )),
+            Ok(_) | Err(fs_erofs::Error::NotFound) => Ok((defaults, Vec::new())),
+            Err(e) => Err(anyhow!("read underlay {origin}: {e}")),
+        }
+    }
+
     fn build_node(
         fs: &Filesystem,
         overlay: &Overlay,
@@ -988,20 +1025,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         match overlay.lookup(path) {
             OverlayLookup::Deleted => return Ok(None),
             OverlayLookup::Hit(OverlayEntry::Modified { content, mode, mtime }) => {
-                // Only the content, mode and mtime were staged. The rest
-                // is still the underlay inode's.
-                let (meta, xattrs) = match fs.lookup_path(path) {
-                    Ok(inode) if inode.is_regular_file() => (
-                        NodeMeta {
-                            mtime,
-                            mtime_nsec: 0,
-                            ..inode_meta(&inode)
-                        },
-                        inode_xattrs(fs, &inode, path, dict)?,
-                    ),
-                    Ok(_) | Err(fs_erofs::Error::NotFound) => (overlay_meta(mtime), Vec::new()),
-                    Err(e) => return Err(anyhow!("read underlay {path}: {e}")),
-                };
+                let (meta, xattrs) = staged_meta(fs, Some(path), false, mtime, dict)?;
                 return Ok(Some(Node::File {
                     mode,
                     data: content,
@@ -1009,15 +1033,26 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                     xattrs,
                 }));
             }
-            OverlayLookup::Hit(OverlayEntry::Created { content, mode, mtime }) => {
+            OverlayLookup::Hit(OverlayEntry::Created {
+                content,
+                mode,
+                mtime,
+                origin,
+            }) => {
+                let (meta, xattrs) = staged_meta(fs, origin.as_deref(), false, mtime, dict)?;
                 return Ok(Some(Node::File {
                     mode,
                     data: content,
-                    meta: overlay_meta(mtime),
-                    xattrs: Vec::new(),
+                    meta,
+                    xattrs,
                 }));
             }
-            OverlayLookup::Hit(OverlayEntry::CreatedDir { mode, mtime }) => {
+            OverlayLookup::Hit(OverlayEntry::CreatedDir {
+                mode,
+                mtime,
+                origin,
+            }) => {
+                let (meta, xattrs) = staged_meta(fs, origin.as_deref(), true, mtime, dict)?;
                 let mut entries: BTreeMap<String, Node> = BTreeMap::new();
                 for (leaf, _) in overlay.iter_dir(path) {
                     let child_path = if path == "/" {
@@ -1032,8 +1067,8 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 return Ok(Some(Node::Dir {
                     mode,
                     entries,
-                    meta: overlay_meta(mtime),
-                    xattrs: Vec::new(),
+                    meta,
+                    xattrs,
                 }));
             }
             OverlayLookup::Hit(OverlayEntry::Deleted) => {
