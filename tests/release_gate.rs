@@ -197,3 +197,21 @@ fn winget_is_submitted_after_the_attach_and_only_with_a_token() {
         "the winget job does not use wingetcreate to submit the new version"
     );
 }
+
+/// The real-device checklist is a person's to tick, so what a tag publishes
+/// is a pre-release until someone has.
+#[test]
+fn a_tag_publishes_a_pre_release() {
+    let release = read(".github/workflows/release.yml");
+    let attach = job(&release, "attach").expect("release.yml has no attach job");
+    for command in ["gh release edit", "gh release create"] {
+        let line = attach
+            .lines()
+            .find(|l| l.trim_start().starts_with(command))
+            .unwrap_or_else(|| panic!("the attach job runs no `{command}`"));
+        assert!(
+            line.contains("--prerelease") && line.contains("--latest=false"),
+            "`{command}` publishes a full release before the manual checklist is done: {line}"
+        );
+    }
+}
