@@ -1,6 +1,6 @@
 [package]
 name = "erofs-win-driver"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # GPL-3.0-or-later because the WinFsp Rust bindings (`winfsp` crate, vendored
 # checked out as a sibling at ../winfsp-rs) are GPL-3.0. The CLI alone (without the `mount`

@@ -163,6 +163,12 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      # A value Windows tells drivers apart by, left over from the driver this
+      # one was copied from, passes every other test: it breaks only a PC
+      # that has both. The family's values are recorded in the skeleton.
+      - name: no identity value is a sibling driver's
+        run: python3 ../winfsp-fs-skeleton/scripts/check-identity.py .
+
       - run: cargo check --locked --no-default-features
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - run: cargo test --locked --no-default-features
