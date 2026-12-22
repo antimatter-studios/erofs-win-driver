@@ -101,7 +101,7 @@ fn metadata_image() -> Vec<u8> {
     };
 
     let selinux = ("security.selinux", ns::SECURITY, b"selinux".as_slice(), SELINUX);
-    let custom = ("user.dataitem.thing", EROFS_XATTR_LONG_PREFIX | 0, b".thing".as_slice(), b"custom-value".as_slice());
+    let custom = ("user.dataitem.thing", EROFS_XATTR_LONG_PREFIX, b".thing".as_slice(), b"custom-value".as_slice());
     let acl_file = encode_posix_acl(&[(0x01, 6, 0), (0x04, 4, 0), (0x20, 4, 0)]);
     let acl_dir = encode_posix_acl(&[(0x01, 7, 0), (0x04, 5, 0), (0x20, 0, 0)]);
     let acl_link = encode_posix_acl(&[(0x01, 6, 0), (0x04, 7, 0), (0x20, 5, 0)]);
@@ -201,7 +201,9 @@ struct Expected {
     nsec: u32,
 }
 
-fn expected_nodes(acl_dir: &[u8], acl_file: &[u8], acl_link: &[u8]) -> Vec<(Expected, BTreeMap<Vec<u8>, Vec<u8>>)> {
+type ExpectedNode = (Expected, BTreeMap<Vec<u8>, Vec<u8>>);
+
+fn expected_nodes(acl_dir: &[u8], acl_file: &[u8], acl_link: &[u8]) -> Vec<ExpectedNode> {
     let selinux = ("security.selinux", 0, b"".as_slice(), SELINUX);
     let custom = ("user.dataitem.thing", 0, b"".as_slice(), b"custom-value".as_slice());
     vec![
