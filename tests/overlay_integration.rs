@@ -202,7 +202,7 @@ fn dismount_sidecar_writes_json_with_expected_schema() {
         .iter()
         .filter_map(|tuple| {
             let parts = tuple.as_array()?;
-            let path = parts.get(0)?.as_str()?.to_string();
+            let path = parts.first()?.as_str()?.to_string();
             Some((path, parts.get(1)?))
         })
         .collect();
