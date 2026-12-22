@@ -178,17 +178,19 @@ cargo build --release
 WinFsp mount + auto-mount service (Windows only):
 
 ```
-cargo build --release --features mount
+cargo build --release --features mount,service
 ```
 
 The `mount` feature pulls in the `winfsp` / `winfsp-sys` / `windows` / `widestring` crates from the path-depended fork at `../winfsp-rs/`. On non-Windows targets the WinFsp adapter is `cfg`-gated to nothing, so the same source tree builds cleanly on macOS/Linux for unit testing the cross-platform overlay layer.
+
+The `service` feature compiles the real `service` subcommand, which the installer registers as `ErofsWatcher`. Without it that subcommand is a stub that exits successfully and mounts nothing. A release is built with the same features.
 
 The release profile statically links the C runtime via [`.cargo/config.toml`](./.cargo/config.toml) so the binary has no `libunwind.dll` import — required for the SCM session-0 launch path where the LocalSystem PATH doesn't reach the LLVM-MinGW runtime dir. `panic = "abort"` is set in `Cargo.toml` for the same release profile.
 
 ### Optional sidecar feature
 
 ```
-cargo build --release --features mount,overlay-sidecar
+cargo build --release --features mount,service,overlay-sidecar
 ```
 
 The `overlay-sidecar` feature pulls `serde` + `serde_json` and enables `--scratch-sidecar PATH` to serialize the overlay state on dismount. Without the feature, `--scratch-sidecar` errors clearly. Default is **off** to keep the binary small.
@@ -204,7 +206,7 @@ The `overlay-sidecar` feature pulls `serde` + `serde_json` and enables `--scratc
 
 ### Building the installer
 
-After `cargo build --release --features mount` finishes:
+After `cargo build --release --features mount,service` finishes:
 
 ```powershell
 installer\build.ps1 -ExePath target\release\erofs.exe -Arch arm64
