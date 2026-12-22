@@ -181,7 +181,9 @@ fn image_without_an_erofs_partition_names_the_partitions_found() {
 
 /// The command the verb ends up running says which partition it chose. With
 /// WinFsp linked in it would mount and block, so it runs in the builds where
-/// `mount` stops after opening the image.
+/// `mount` stops after opening the image. What status such a build exits with
+/// is not this test's subject (#51): that the image was opened shows in the
+/// command getting as far as the missing WinFsp mount.
 #[cfg(not(all(windows, feature = "mount")))]
 #[test]
 fn mount_command_reports_the_partition_it_selected() {
@@ -194,6 +196,14 @@ fn mount_command_reports_the_partition_it_selected() {
         .expect("run erofs mount");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stdout}{stderr}");
-    assert!(stdout.contains("partition 2"), "{stdout}{stderr}");
+    let selected = format!(
+        "erofs: mounting partition 2 of {} (EROFS partitions: 2, 3; choose one with --part N)",
+        file.path().display()
+    );
+    assert!(
+        stdout.lines().any(|line| line == selected),
+        "{stdout}{stderr}"
+    );
+    assert!(stderr.contains("WinFsp mount"), "{stdout}{stderr}");
+    assert!(!stderr.contains("opening EROFS on"), "{stdout}{stderr}");
 }
