@@ -17,7 +17,8 @@ Description: |
   console session via WinFsp; detach and it unmounts cleanly. The
   installer also wires a "Mount as erofs" right-click verb on .img
   files for offline disk-image inspection, and ships a CLI for
-  browsing without mounting (info, ls, stat, cat, tree, parts, audit).
+  browsing without mounting and managing mounts (info, ls, cat, watch,
+  service, mount).
 
   Setup.exe chains the WinFsp redistributable so end users only run
   one installer. Read-write is the default mount mode; pass --ro to
