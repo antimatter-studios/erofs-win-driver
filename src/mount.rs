@@ -371,26 +371,46 @@ impl Mount {
     /// `overwrite` callback calls, outside the adapter so it is tested
     /// on every host. Returns the allocation size to report for the
     /// file, or a raw NTSTATUS.
+    ///
+    /// An overwrite empties the file and keeps its mode.
+    /// `allocation_size` is space the caller wants set aside, not a
+    /// length, so it never becomes content: the overlay grows in memory
+    /// as the file is written, and the request is only reported back,
+    /// rounded up to 4 KiB.
     pub fn overwrite_path(
         &self,
         unix_path: &str,
         allocation_size: u64,
     ) -> std::result::Result<u64, i32> {
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const ALLOCATION_UNIT: u64 = 4096;
         if self.write_mode == WriteMode::ReadOnly {
             return Err(ntstatus::MEDIA_WRITE_PROTECTED);
         }
-        if matches!(
-            self.security_by_name_path(unix_path),
-            Ok(sec) if sec.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
-        ) {
-            return Err(ntstatus::INVALID_DEVICE_REQUEST);
-        }
-        // Equivalent to truncate-to-zero. The allocation size is dropped:
-        // the callback took `allocation_size.min(0)`, always 0.
-        let _ = allocation_size;
-        self.overlay.write_file(unix_path, Vec::new(), 0o100644);
-        Ok(0)
+        let mode = match self.overlay.lookup(unix_path) {
+            OverlayLookup::Hit(
+                OverlayEntry::Created { mode, .. } | OverlayEntry::Modified { mode, .. },
+            ) => mode,
+            OverlayLookup::Hit(OverlayEntry::CreatedDir { .. }) => {
+                return Err(ntstatus::INVALID_DEVICE_REQUEST)
+            }
+            OverlayLookup::Hit(OverlayEntry::Deleted) | OverlayLookup::Deleted => {
+                return Err(ntstatus::OBJECT_NAME_NOT_FOUND)
+            }
+            OverlayLookup::Miss => {
+                let inode = self
+                    .fs
+                    .lookup_path(unix_path)
+                    .map_err(|e| ntstatus_for(&e))?;
+                if !inode.is_regular_file() {
+                    return Err(ntstatus::INVALID_DEVICE_REQUEST);
+                }
+                inode.mode
+            }
+        };
+        self.overlay.write_file(unix_path, Vec::new(), mode);
+        Ok(allocation_size
+            .checked_next_multiple_of(ALLOCATION_UNIT)
+            .unwrap_or(u64::MAX - (ALLOCATION_UNIT - 1)))
     }
 
     /// Rename `from` to `to` through the overlay and underlay, moving
