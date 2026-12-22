@@ -66,8 +66,8 @@ enum Cmd {
     Service,
     /// Mount one partition. Spawned by Watch/Service per detected hit.
     /// On Windows with `--features mount`, dispatches into the WinFsp
-    /// adapter; on non-Windows or when the feature is off, prints a
-    /// hint and exits cleanly so the same binary builds everywhere.
+    /// adapter; on non-Windows or when the feature is off, fails with an
+    /// error naming what the build lacks.
     Mount {
         disk: String,
         #[arg(long)]
@@ -185,8 +185,8 @@ fn main() -> Result<()> {
 
 /// Open the given disk/partition as an EROFS filesystem and mount it on
 /// `drive` via WinFsp. Blocks until Ctrl-C. On non-Windows hosts (or
-/// when built without `--features mount`), `Mount::run` prints a
-/// diagnostic and returns Ok so cross-platform `cargo build` succeeds.
+/// when built without `--features mount`), `Mount::run` returns an error
+/// naming what the build lacks.
 fn cmd_mount(
     disk: &str,
     drive: &str,
