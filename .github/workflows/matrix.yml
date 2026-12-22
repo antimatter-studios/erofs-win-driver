@@ -59,8 +59,6 @@ jobs:
     runs-on: windows-latest
     needs: [matrix-images]
     timeout-minutes: 60
-    env:
-      LLVM_MINGW_VER: 20260421
     steps:
       - uses: actions/checkout@v4
         # No submodules; winfsp-rs is a sibling like everything else,
@@ -108,27 +106,22 @@ jobs:
           rustup target add x86_64-pc-windows-gnullvm
           rustc --version
 
-      - name: install LLVM-MinGW (gnullvm toolchain)
-        shell: pwsh
-        run: |
-          # Provides the gnullvm runtime + sysroot. Its standalone
-          # release zip does NOT ship libclang.dll, so libclang for
-          # bindgen comes from the separate step below.
-          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/${{ env.LLVM_MINGW_VER }}/llvm-mingw-${{ env.LLVM_MINGW_VER }}-ucrt-x86_64.zip"
-          $zip = "$env:RUNNER_TEMP\llvm-mingw.zip"
-          Invoke-WebRequest -Uri $url -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\llvm-mingw" -Force
-          $extracted = Get-ChildItem "$env:RUNNER_TEMP\llvm-mingw" -Directory | Select-Object -First 1
-          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $extracted.FullName 'bin')
+      - name: keep the verified LLVM archives for when their host is down
+        uses: actions/cache@v4
+        with:
+          path: tmp/kept-downloads
+          key: kept-llvm-x86_64-${{ hashFiles('scripts/fetch-llvm.sh') }}
 
-      - name: install LLVM (libclang for bindgen)
+      - name: fetch LLVM-MinGW (gnullvm toolchain) and LLVM
+        shell: bash
+        run: bash scripts/fetch-llvm.sh x86_64
+
+      - name: set up LLVM (libclang for bindgen)
         uses: KyleMayes/install-llvm-action@v2
         with:
-          # Pinned to 18.1 for the same reason release.yml pins it: old
-          # enough to parse LLVM-MinGW's clang-22 sysroot headers
-          # without the AVX-512 self-compile errors a same-version
-          # libclang trips on.
+          # fetch-llvm.sh has already checked and unpacked it there.
           version: '18.1'
+          cached: 'true'
           directory: ${{ runner.temp }}/llvm
 
       - name: install WinFsp (build-time headers + libs)
@@ -239,6 +232,29 @@ jobs:
           Copy-Item $installed target\release\erofs-host.exe -Force
           Write-Host "the matrix runs $installed"
 
+      - name: name ext4-win-driver's newest installer and its checksum
+        id: sibling
+        if: inputs.installer != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/sibling-setup.sh >> "$GITHUB_OUTPUT"
+
+      - name: keep that installer for when its host is down
+        if: inputs.installer != ''
+        uses: actions/cache@v4
+        with:
+          path: sibling
+          key: kept-sibling-${{ steps.sibling.outputs.sha256 }}
+
+      - name: fetch ext4-win-driver's installer
+        if: inputs.installer != ''
+        shell: bash
+        env:
+          URL: ${{ steps.sibling.outputs.url }}
+          SHA256: ${{ steps.sibling.outputs.sha256 }}
+        run: bash scripts/kept-download.sh "$URL" "$SHA256" sibling
+
       # TWO DRIVERS ON ONE PC. A sibling's newest published installer goes on
       # beside this one and comes off again, and the matrix below then mounts
       # with what is left. After the matrix the sibling goes back, and must
@@ -246,17 +262,10 @@ jobs:
       - name: ext4-win-driver installs beside it, and leaves without taking it along
         if: inputs.installer != ''
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $repo = 'antimatter-studios/ext4-win-driver'
-          $tag = gh release list --repo $repo --limit 1 --json tagName --jq '.[0].tagName'
-          if (-not $tag) { throw "$repo has no release" }
-          gh release download $tag --repo $repo --pattern '*-x64-Setup.exe' --dir sibling
-          if ($LASTEXITCODE -ne 0) { throw "could not download $repo $tag" }
           $setup = (Get-ChildItem sibling\*-x64-Setup.exe).FullName
-          Write-Host "beside ext4-win-driver $tag, $((Get-FileHash $setup).Hash)"
+          Write-Host "beside $(Split-Path -Leaf $setup), $((Get-FileHash $setup).Hash)"
           $check = '..\winfsp-fs-skeleton\scripts\side-by-side.ps1'
           & $check -Action Add -Setup $setup -StillWorks erofs-win-driver, ext4-win-driver
           & $check -Action Remove -Setup $setup -StillWorks erofs-win-driver
