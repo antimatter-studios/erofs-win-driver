@@ -29,7 +29,7 @@ use winfsp_fs_skeleton::device::{BlockSource, FileSource};
 use winfsp_fs_skeleton::partition;
 
 use crate::overlay::{normalize_path, Overlay, OverlayEntry, OverlayLookup};
-use crate::replace_file::replace_file;
+use crate::replace_file::{check_replaceable, replace_file};
 
 /// A `BlockRead` shim that:
 ///   - Forwards every read into a `FileSource` (sector-aligned raw-disk
@@ -94,6 +94,28 @@ pub enum DismountPolicy {
     /// image is left untouched and the new one carries every Created /
     /// Modified / non-Deleted entry.
     Rebuild(PathBuf),
+}
+
+impl DismountPolicy {
+    /// Fail if the policy's output path cannot be written. Called before
+    /// the mount: at dismount the overlay holds the user's changes, and
+    /// there is nowhere else to put them.
+    ///
+    /// It asks for what the dismount will need: a file already at the path is
+    /// opened and not truncated, and one created beside it is removed again.
+    pub fn check_output(&self) -> Result<()> {
+        let (option, path) = match self {
+            DismountPolicy::Discard => return Ok(()),
+            DismountPolicy::Sidecar(path) => ("--scratch-sidecar", path),
+            DismountPolicy::Rebuild(path) => ("--scratch-rebuild", path),
+        };
+        check_replaceable(path).with_context(|| {
+            format!(
+                "{option} cannot write {}; nothing was mounted",
+                path.display()
+            )
+        })
+    }
 }
 
 /// Per-mount writability flag. `Writable` is the new default — writes
@@ -972,28 +994,16 @@ impl AtDismount {
         match &self.policy {
             DismountPolicy::Discard => {
                 self.overlay.clear();
+                Ok(())
             }
-            DismountPolicy::Sidecar(path) => {
-                if let Err(e) = write_sidecar(&self.overlay, path) {
-                    eprintln!("warning: --scratch-sidecar failed: {e:#}");
-                }
-            }
-            DismountPolicy::Rebuild(path) => {
-                // Re-open the underlay at the same partition slice for
-                // the rebuild walk.
-                match Mount::reopen_for_rebuild(&self.image, self.partition) {
-                    Ok(reopened) => {
-                        if let Err(e) = rebuild_image(&reopened.fs, &self.overlay, path) {
-                            eprintln!("warning: --scratch-rebuild failed: {e:#}");
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("warning: --scratch-rebuild reopen failed: {e:#}");
-                    }
-                }
-            }
+            DismountPolicy::Sidecar(path) => write_sidecar(&self.overlay, path)
+                .context("--scratch-sidecar failed, and the changes are lost"),
+            // Re-open the underlay at the same partition slice for the
+            // rebuild walk.
+            DismountPolicy::Rebuild(path) => Mount::reopen_for_rebuild(&self.image, self.partition)
+                .and_then(|reopened| rebuild_image(&reopened.fs, &self.overlay, path))
+                .context("--scratch-rebuild failed, and the changes are lost"),
         }
-        Ok(())
     }
 }
 

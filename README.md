@@ -105,6 +105,8 @@ Three dismount policies decide what happens to the staged writes. A `<PATH>` tha
 | `--scratch-rebuild <PATH>` | Walk the merged tree (overlay + underlay), emit a new EROFS image at `<PATH>` via the bundled `mkfs_erofs` library function. If any part of the underlay cannot be read, the rebuild fails and names the path rather than writing an image without it | Commit changes to a new image |
 | `--ro` | Reject all writes at the WinFsp callback layer with `STATUS_MEDIA_WRITE_PROTECTED` | Force read-only even on the "default" R/W mount |
 
+A `<PATH>` that cannot be written is refused before anything is mounted. If the sidecar or the rebuild still fails at dismount, the changes are lost and `erofs mount` exits with an error.
+
 **Caveat: the overlay is in-memory.** Large writes can OOM. There is no streaming-to-disk overflow path. If you intend to write multi-GB into a mounted volume, use `--scratch-rebuild` and ensure host RAM is proportional to the changes.
 
 The right-click verb invokes [`installer/Mount-Erofs.ps1`](./installer/Mount-Erofs.ps1) which takes a `-ReadOnly` switch. To force the verb itself read-only, edit `HKCR\SystemFileAssociations\.img\shell\MountAsErofs\command` to add `-ReadOnly` to the script invocation.
