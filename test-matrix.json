@@ -155,6 +155,11 @@
           "op": "build-erofs-image"
         },
         {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/erofs-basic.img",
+          "dest": "{vm.workdir}/erofs-basic.img"
+        },
+        {
           "op": "win-serial-via-mount",
           "drive": "S",
           "expect_serial": "5D0A-E107"
