@@ -144,6 +144,22 @@
       "image": "erofs-basic.img",
       "_attempts": [],
       "_notes": "Placeholder for overlay-sidecar (--scratch-sidecar) coverage. The driver's RW path is in-memory overlay only; on dismount with --scratch-sidecar=PATH it serialises overlay state to JSON. The shared scripts/win/ ops don't have a sidecar emit + replay op shape, and per inst 2's review that shape is consumer-specific (not upstream-worthy). Unblock requires writing erofs-specific powershell op-defs in this repo's scripts/win/erofs-sidecar-*.ps1 plus matching [ops.erofs-sidecar-*] entries in harness.toml. Defer until the user signals interest in RW coverage."
+    },
+    "mount-volume-serial": {
+      "status": "pending",
+      "image": "erofs-basic.img",
+      "_attempts": [],
+      "_notes": "The volume serial number Windows shows is the volume's own: the first eight digits of the UUID build-fixtures.sh gives mkfs (5d0ae107-6c3b-4f0e-9a51-3b7c2f18d4a6), never a constant.",
+      "recipe": [
+        {
+          "op": "build-erofs-image"
+        },
+        {
+          "op": "win-serial-via-mount",
+          "drive": "S",
+          "expect_serial": "5D0A-E107"
+        }
+      ]
     }
   }
 }

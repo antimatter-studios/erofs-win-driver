@@ -239,6 +239,29 @@ jobs:
           Copy-Item $installed target\release\erofs-host.exe -Force
           Write-Host "the matrix runs $installed"
 
+      # TWO DRIVERS ON ONE PC. A sibling's newest published installer goes on
+      # beside this one and comes off again, and the matrix below then mounts
+      # with what is left. After the matrix the sibling goes back, and must
+      # survive this driver's own uninstall.
+      - name: ext4-win-driver installs beside it, and leaves without taking it along
+        if: inputs.installer != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'antimatter-studios/ext4-win-driver'
+          $tag = gh release list --repo $repo --limit 1 --json tagName --jq '.[0].tagName'
+          if (-not $tag) { throw "$repo has no release" }
+          gh release download $tag --repo $repo --pattern '*-x64-Setup.exe' --dir sibling
+          if ($LASTEXITCODE -ne 0) { throw "could not download $repo $tag" }
+          $setup = (Get-ChildItem sibling\*-x64-Setup.exe).FullName
+          Write-Host "beside ext4-win-driver $tag, $((Get-FileHash $setup).Hash)"
+          $check = '..\winfsp-fs-skeleton\scripts\side-by-side.ps1'
+          & $check -Action Add -Setup $setup -StillWorks erofs-win-driver, ext4-win-driver
+          & $check -Action Remove -Setup $setup -StillWorks erofs-win-driver
+          Copy-Item "$env:ProgramFiles\erofs-win-driver\erofs.exe" target\release\erofs.exe -Force
+
       - name: the host verifiers' erofs runs with Git Bash path conversion off
         # The verifiers run `target/release/erofs ls IMAGE /subdir` from Git
         # Bash, which rewrites a POSIX-looking argument before a native
@@ -284,7 +307,14 @@ jobs:
         # marker for the overlay-sidecar op shape that does not exist yet.
         # A run that executed fewer than 7 cannot pass, whatever its status.
         shell: bash
-        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 7
+        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 8
+
+      - name: ext4-win-driver goes back beside it, before it is uninstalled
+        if: inputs.installer != ''
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem sibling\*-x64-Setup.exe).FullName
+          & ..\winfsp-fs-skeleton\scripts\side-by-side.ps1 -Action Add -Setup $setup -StillWorks erofs-win-driver, ext4-win-driver
 
       - name: uninstall it silently, and check nothing is left behind
         if: inputs.installer != ''
@@ -293,6 +323,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $setup = (Get-ChildItem 'dist\erofs-win-driver-*-x64-Setup.exe' | Select-Object -First 1).FullName
           installer\verify-uninstall.ps1 -SetupPath $setup
+
+      - name: ext4-win-driver still works once it is gone
+        if: inputs.installer != ''
+        shell: pwsh
+        run: ..\winfsp-fs-skeleton\scripts\side-by-side.ps1 -Action Check -StillWorks ext4-win-driver
 
       - name: upload matrix logs and diagnostics
         if: always()

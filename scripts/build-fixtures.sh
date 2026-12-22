@@ -31,5 +31,5 @@ printf 'nested\n' > "$src/subdir/nested.txt"
 
 # -b 4096: test-matrix.json expects a 4 KiB block size whatever the page
 # size of the machine building the image.
-mkfs.erofs -b 4096 -L rsmkfs "$out/erofs-basic.img" "$src" >/dev/null
+mkfs.erofs -b 4096 -L rsmkfs -U 5d0ae107-6c3b-4f0e-9a51-3b7c2f18d4a6 "$out/erofs-basic.img" "$src" >/dev/null
 echo "built $out/erofs-basic.img"
