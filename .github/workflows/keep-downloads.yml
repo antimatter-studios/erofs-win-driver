@@ -1,0 +1,90 @@
+# Keeps a verified copy of every release download the installers are built from
+# and tested beside on main, for when GitHub's release storage is down (#48).
+#
+# release.yml runs on tags, and a run on a tag can read the cache entries saved
+# on main but not those another tag's run saved. GitHub also drops an entry
+# nothing has read for seven days. So main saves them, and a run every three
+# days keeps them in use. It gates nothing: ci.yml fetches the same way.
+name: keep-downloads
+
+on:
+  schedule:
+    - cron: '23 4 */3 * *'
+  push:
+    branches: [main]
+    paths:
+      - scripts/fetch-llvm.sh
+      - scripts/fetch-winfsp-msi.sh
+      - scripts/kept-download.sh
+      - scripts/sibling-setup.sh
+      - installer/build.ps1
+      - .github/workflows/keep-downloads.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  llvm:
+    name: LLVM (${{ matrix.llvm_arch }})
+    # Windows, because an entry saved on another system is not found there.
+    # x64 for both: the arm64 archives are only checked and unpacked.
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        llvm_arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: keep the verified LLVM archives for when their host is down
+        uses: actions/cache@v4
+        with:
+          path: tmp/kept-downloads
+          key: kept-llvm-${{ matrix.llvm_arch }}-${{ hashFiles('scripts/fetch-llvm.sh') }}
+
+      - name: fetch LLVM-MinGW (gnullvm toolchain) and LLVM
+        shell: bash
+        run: bash scripts/fetch-llvm.sh ${{ matrix.llvm_arch }}
+
+  winfsp-msi:
+    name: WinFsp MSI
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: keep the WinFsp MSI for when its host is down
+        uses: actions/cache@v4
+        with:
+          path: installer/redist
+          key: kept-winfsp-msi-${{ hashFiles('installer/build.ps1') }}
+
+      - name: fetch the WinFsp MSI the installer bundles
+        shell: bash
+        run: bash scripts/fetch-winfsp-msi.sh
+
+  sibling:
+    name: ext4-win-driver's installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: name ext4-win-driver's newest installer and its checksum
+        id: sibling
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/sibling-setup.sh >> "$GITHUB_OUTPUT"
+
+      - name: keep that installer for when its host is down
+        uses: actions/cache@v4
+        with:
+          path: sibling
+          key: kept-sibling-${{ steps.sibling.outputs.sha256 }}
+
+      - name: fetch ext4-win-driver's installer
+        shell: bash
+        env:
+          URL: ${{ steps.sibling.outputs.url }}
+          SHA256: ${{ steps.sibling.outputs.sha256 }}
+        run: bash scripts/kept-download.sh "$URL" "$SHA256" sibling

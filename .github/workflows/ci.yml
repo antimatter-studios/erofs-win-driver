@@ -129,26 +129,16 @@ jobs:
         # intuition, and it is wrong: cargo needs the manifest to exist,
         # not the code to compile.
 
+      # The family's one installer: the newest chore, checked against its
+      # release's own checksums, with a kept copy for an outage of the release
+      # host from the rust-fs-core release after v0.7.1 on (#48).
+      - uses: antimatter-studios/rust-fs-core/.github/actions/install-chore@latest
+
       - name: check out sibling repos
         # The family repos are siblings, not submodules; the refs live
         # in chores.yml so this reads them from there rather than
-        # restating them. chore itself is fetched at a pinned version —
-        # an unpinned installer would make this workflow depend on
-        # whatever chore shipped that morning, which is the opposite of
-        # what pinning the siblings is for.
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64)   asset="chore-0.9.0-linux-x86_64.tar.gz" ;;
-            Linux-aarch64)  asset="chore-0.9.0-linux-arm64.tar.gz" ;;
-            Darwin-arm64)   asset="chore-0.9.0-darwin-arm64.tar.gz" ;;
-            Darwin-x86_64)  asset="chore-0.9.0-darwin-x86_64.tar.gz" ;;
-            *) echo "no chore build for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
-          esac
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://github.com/antimatter-studios/chore/releases/download/v0.9.0/$asset" \
-            | sudo tar xz -C /usr/local/bin chore
-          chore siblings
+        # restating them.
+        run: chore siblings
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -180,8 +170,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
-    env:
-      LLVM_MINGW_VER: 20260421
     steps:
       - uses: actions/checkout@v4
         # No submodules; winfsp-rs is a sibling like everything else,
@@ -229,27 +217,22 @@ jobs:
           rustup target add x86_64-pc-windows-gnullvm
           rustc --version
 
-      - name: install LLVM-MinGW (gnullvm toolchain)
-        shell: pwsh
-        run: |
-          # Provides the gnullvm runtime + sysroot. Its standalone
-          # release zip does NOT ship libclang.dll, so libclang for
-          # bindgen comes from the separate step below.
-          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/${{ env.LLVM_MINGW_VER }}/llvm-mingw-${{ env.LLVM_MINGW_VER }}-ucrt-x86_64.zip"
-          $zip = "$env:RUNNER_TEMP\llvm-mingw.zip"
-          Invoke-WebRequest -Uri $url -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\llvm-mingw" -Force
-          $extracted = Get-ChildItem "$env:RUNNER_TEMP\llvm-mingw" -Directory | Select-Object -First 1
-          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $extracted.FullName 'bin')
+      - name: keep the verified LLVM archives for when their host is down
+        uses: actions/cache@v4
+        with:
+          path: tmp/kept-downloads
+          key: kept-llvm-x86_64-${{ hashFiles('scripts/fetch-llvm.sh') }}
 
-      - name: install LLVM (libclang for bindgen)
+      - name: fetch LLVM-MinGW (gnullvm toolchain) and LLVM
+        shell: bash
+        run: bash scripts/fetch-llvm.sh x86_64
+
+      - name: set up LLVM (libclang for bindgen)
         uses: KyleMayes/install-llvm-action@v2
         with:
-          # Pinned to 18.1 for the same reason release.yml pins it: old
-          # enough to parse LLVM-MinGW's clang-22 sysroot headers
-          # without the AVX-512 self-compile errors a same-version
-          # libclang trips on.
+          # fetch-llvm.sh has already checked and unpacked it there.
           version: '18.1'
+          cached: 'true'
           directory: ${{ runner.temp }}/llvm
 
       - name: install WinFsp (build-time headers + libs)
