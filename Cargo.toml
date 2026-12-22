@@ -32,7 +32,8 @@ rust-fs-erofs = { path = "../rust-fs-erofs", version = "0.5" }
 # `watch` and the WinFsp `mount` Ctrl-C path.
 ctrlc = "3"
 # File identity on Windows and Unix, so that a `--scratch-*` output that is
-# the mounted image is refused however it is spelled. MIT or Unlicense.
+# the mounted image is refused however it is spelled: when the mount starts,
+# and again when the dismount is about to replace it. MIT or Unlicense.
 same-file = "1"
 # Optional, enabled via the `overlay-sidecar` feature. Used solely by
 # the `--scratch-sidecar` dismount policy, which serialises the in-

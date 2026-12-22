@@ -7,6 +7,7 @@
 //!
 //! License: GPL-3.0-or-later (see Cargo.toml).
 
+mod image_file;
 pub mod mount;
 pub mod overlay;
 pub mod probe;

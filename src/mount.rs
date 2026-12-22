@@ -228,7 +228,7 @@ impl Mount {
             image: image.to_path_buf(),
             partition: None,
             selection: None,
-            overlay: Arc::new(Overlay::new()),
+            overlay: Arc::new(Overlay::over(image)),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
         })
@@ -284,7 +284,7 @@ impl Mount {
             image: image.to_path_buf(),
             partition: Some(n),
             selection: None,
-            overlay: Arc::new(Overlay::new()),
+            overlay: Arc::new(Overlay::over(image)),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
         })
@@ -879,8 +879,14 @@ fn write_sidecar(overlay: &Overlay, path: &Path) -> Result<()> {
     let snap = overlay.snapshot();
     let json =
         serde_json::to_vec_pretty(&snap).map_err(|e| anyhow!("serialise overlay snapshot: {e}"))?;
-    replace_file(path, &json)
-        .with_context(|| format!("write overlay sidecar to {}", path.display()))?;
+    // Since the mount, the path may have become a link to the image, or its
+    // directory a link to the image's.
+    replace_file(path, &json, overlay.image()).with_context(|| {
+        format!(
+            "write overlay sidecar to {}; the staged changes were not saved",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -898,6 +904,9 @@ fn write_sidecar(_overlay: &Overlay, path: &Path) -> Result<()> {
 /// `out_path`. The original underlay image is untouched. Block size is
 /// inherited from the underlay's superblock so the rebuilt image keeps
 /// the same on-disk geometry.
+///
+/// An `out_path` that names the image is refused if `overlay` knows its image,
+/// as the overlay of a [`Mount`] does.
 pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Result<()> {
     use fs_erofs::mkfs::{build_image_with, BuildOptions, Node, NodeMeta, XattrSpec};
     use fs_erofs::xattr::{ns, resolve_full_name, EROFS_XATTR_LONG_PREFIX};
@@ -1230,8 +1239,13 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
     };
     let bytes = build_image_with(root, blkszbits, options)
         .map_err(|e| anyhow!("rebuild EROFS image: {e}"))?;
-    replace_file(out_path, &bytes)
-        .with_context(|| format!("write rebuilt image to {}", out_path.display()))?;
+    // As for a sidecar, the path may have come to name the image.
+    replace_file(out_path, &bytes, overlay.image()).with_context(|| {
+        format!(
+            "write rebuilt image to {}; the staged changes were not saved",
+            out_path.display()
+        )
+    })?;
     Ok(())
 }
 
