@@ -210,7 +210,8 @@ pub struct Overlay {
     /// Path → overlay state. Paths are stored normalised
     /// (leading `/`, no trailing `/`, `.`/`..` resolved).
     entries: RwLock<BTreeMap<String, OverlayEntry>>,
-    /// Directories recreated after a deletion (or created below one).
+    /// Directories recreated after a deletion (or created below one), and
+    /// directories renamed over a deleted path.
     /// Their old underlay subtree stays hidden, while overlay-created
     /// children beneath them remain visible.
     opaque_dirs: RwLock<BTreeSet<String>>,
@@ -655,8 +656,13 @@ fn rename_subtree_locked(
     }
 
     // Replace anything already staged at the destination.
+    let was_deleted = matches!(map.get(to), Some(OverlayEntry::Deleted));
     map.retain(|k, _| k != to && !k.starts_with(&to_prefix));
     opaque.retain(|o| o != to && !o.starts_with(&to_prefix));
+    if was_deleted {
+        // The marker dropped here also hid what the underlay has beneath it.
+        opaque.insert(to.to_string());
+    }
 
     let moved_opaque: Vec<String> = opaque
         .iter()
