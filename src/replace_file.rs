@@ -251,4 +251,28 @@ mod tests {
         let mode = fs::metadata(&output).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+
+    /// Asked inside the write: a mode that is right only afterwards has let
+    /// others read the new contents meanwhile (#91).
+    #[cfg(unix)]
+    #[test]
+    fn a_private_output_is_private_while_it_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("output");
+        fs::write(&output, b"earlier").unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut during = None;
+        replace_with(
+            &output,
+            |file| {
+                during = Some(file.metadata()?.permissions().mode() & 0o777);
+                file.write_all(b"new")
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(during.map(|m| format!("{m:o}")).as_deref(), Some("600"));
+        assert_eq!(fs::read(&output).unwrap(), b"new");
+    }
 }
