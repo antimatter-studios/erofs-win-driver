@@ -217,6 +217,42 @@ fn dismount_sidecar_writes_json_with_expected_schema() {
     );
 }
 
+#[cfg(feature = "overlay-sidecar")]
+#[test]
+fn sidecar_records_where_a_renamed_entry_came_from() {
+    use erofs_win_driver::overlay::OverlayEntry;
+
+    let tf = write_tempimg(&build_underlay_image());
+    let sidecar_dir = tempfile::tempdir().expect("tempdir");
+    let sidecar_path = sidecar_dir.path().join("overlay.json");
+    let m = Mount::open_direct(tf.path())
+        .expect("open")
+        .with_dismount_policy(DismountPolicy::Sidecar(sidecar_path.clone()));
+    m.overlay
+        .create_file("/new.txt", b"created".to_vec(), 0o100644);
+    m.rename_path("/hello.txt", "/moved.txt", false)
+        .expect("rename");
+    m.apply_dismount_policy().expect("apply sidecar");
+
+    let raw = std::fs::read(&sidecar_path).expect("read sidecar");
+    let entries: Vec<(String, OverlayEntry)> = serde_json::from_slice(&raw).expect("parse");
+    assert_eq!(entries, m.overlay.snapshot());
+
+    let json: serde_json::Value = serde_json::from_slice(&raw).expect("parse json");
+    let created = |path: &str| {
+        json.as_array()
+            .expect("array")
+            .iter()
+            .find(|pair| pair[0] == path)
+            .map(|pair| pair[1]["Created"].clone())
+            .expect("the entry")
+    };
+    assert_eq!(created("/moved.txt")["origin"], "/hello.txt");
+    // A new file's entry is written as it was before `origin` existed, and
+    // an entry without it still parses.
+    assert!(created("/new.txt").get("origin").is_none());
+}
+
 #[cfg(not(feature = "overlay-sidecar"))]
 #[test]
 fn dismount_sidecar_without_feature_errors_clearly() {
