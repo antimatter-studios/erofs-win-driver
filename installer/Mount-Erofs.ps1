@@ -17,7 +17,8 @@
   Force a specific drive letter (e.g. 'X:'). Optional. Default: first free.
 
 .PARAMETER Part
-  1-indexed partition number for whole-disk images. Optional.
+  1-indexed partition number for whole-disk images. Optional. Default: the
+  first partition that holds an EROFS filesystem.
 
 .PARAMETER ReadOnly
   Mount read-only. Default is read-write -- pass this switch when you

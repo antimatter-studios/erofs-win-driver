@@ -234,7 +234,7 @@ This requires WinFsp installed and runs only on Windows. (The `--ignored` test c
 - **EROFS is read-only by format**. The "writable mount" is an in-memory overlay; persistence requires explicit `--scratch-sidecar` or `--scratch-rebuild` on dismount.
 - **Overlay is in-memory**. Large writes (multi-GB) can OOM. Use `--scratch-rebuild` and provision RAM accordingly.
 - **No multi-device WRITER**. The `rust-fs-erofs` library reads multi-device images correctly, but the bundled `mkfs_erofs` doesn't emit them yet (upstream `mkfs.erofs --blobdev` is broken in 1.9 — we're waiting on the fix to validate against an oracle).
-- **Right-click verb caveat**: opening an `.img` containing multiple partitions via "Mount as erofs" mounts only the first detected EROFS partition. Use the CLI with `--part N` for partition selection.
+- **Right-click verb caveat**: opening an `.img` containing multiple partitions via "Mount as erofs" mounts only the first partition that holds an EROFS filesystem, as `erofs mount` does without `--part`, and the console names the one chosen. Use the CLI with `--part N` for partition selection.
 - **No real-device testing yet**: CI mounts images through WinFsp on x64 Windows runners. A physical disk, the auto-mount service across a reboot, and an arm64 mount have not been checked.
 
 ## License
