@@ -119,8 +119,8 @@ on it.
 Standard "Apps & features" / Add-Remove-Programs entry, or:
 
 ```powershell
-# Bundle install:
-"%ProgramData%\Package Cache\{b6d4e8a1-3f29-4c7d-9e22-1a8c5d6f7e34}\erofs-win-driver-<ver>-Setup.exe" /uninstall
+# Bundle install, with the Setup.exe it was installed from:
+.\erofs-win-driver-<ver>-<arch>-Setup.exe /uninstall
 
 # MSI-only install:
 msiexec /x dist\erofs-win-driver-<ver>.msi

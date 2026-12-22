@@ -10,6 +10,17 @@ pull request; a release gathers them into a section here.
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-22
+
+### Fixed
+
+- **A mounted volume has its own serial number.** It is the first eight digits
+  of the EROFS UUID, as `vol X:` prints it. 0.1.0 gave none, so Windows had
+  nothing to tell two mounted volumes apart by. An image with no UUID shows
+  0000-0000.
+- `installer/README.md` uninstalls with this driver's `Setup.exe`, not a path
+  that belongs to ext4-win-driver.
+
 ## [0.1.0] — 2026-12-22
 
 ### Added

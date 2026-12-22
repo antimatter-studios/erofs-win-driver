@@ -20,7 +20,7 @@ The Windows-driver scaffolding (SCM service, disk-arrival watcher, WinFsp.Launch
 
 ## Status
 
-Released as a pre-release: [v0.1.0](https://github.com/antimatter-studios/erofs-win-driver/releases/tag/v0.1.0).
+Released as a pre-release: [v0.1.1](https://github.com/antimatter-studios/erofs-win-driver/releases/tag/v0.1.1).
 
 - [x] CLI: `info`, `ls`, `cat`, `watch`, `service`, `mount`
 - [x] MBR/GPT partition parsing (via the skeleton's `partition` module)

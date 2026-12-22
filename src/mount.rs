@@ -2214,7 +2214,11 @@ mod winfsp_adapter {
             .case_sensitive_search(true)
             .case_preserved_names(true)
             .unicode_on_disk(true)
-            .filesystem_name("erofs");
+            .filesystem_name("erofs")
+            // The volume's own, so Windows never takes two volumes for one.
+            .volume_serial_number(winfsp_fs_skeleton::translate::volume_serial(
+                &ctx.fs().superblock().uuid,
+            ));
         // `--ro` actually means read-only now: flip the volume flag so
         // the cache manager short-circuits writes at the kernel level
         // and Explorer renders the volume as RO. Writable is the default.
