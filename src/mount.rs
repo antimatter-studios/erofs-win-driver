@@ -509,6 +509,115 @@ impl Mount {
         }
     }
 
+    /// What the WinFsp `get_security_by_name` callback reports for
+    /// `unix_path`: whether it is a symlink reparse point and its
+    /// Windows file attributes.
+    ///
+    /// `Err(status)` is the raw NTSTATUS for the callback; a
+    /// tombstoned or absent path is `STATUS_OBJECT_NAME_NOT_FOUND`.
+    pub fn security_by_name_path(
+        &self,
+        unix_path: &str,
+    ) -> std::result::Result<PathSecurity, i32> {
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let read_only = self.write_mode == WriteMode::ReadOnly;
+        let base = if read_only {
+            FILE_ATTRIBUTE_READONLY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        match self.overlay.lookup(unix_path) {
+            OverlayLookup::Deleted => Err(ntstatus::OBJECT_NAME_NOT_FOUND),
+            OverlayLookup::Hit(entry) => {
+                let mut attributes = base;
+                if entry.is_dir() {
+                    attributes |= FILE_ATTRIBUTE_DIRECTORY;
+                    attributes &= !FILE_ATTRIBUTE_NORMAL;
+                }
+                Ok(PathSecurity {
+                    reparse: false,
+                    attributes,
+                })
+            }
+            OverlayLookup::Miss => {
+                let inode = self
+                    .fs
+                    .lookup_path(unix_path)
+                    .map_err(|e| ntstatus_for(&e))?;
+                let mut attributes = base;
+                if inode.is_dir() {
+                    attributes |= FILE_ATTRIBUTE_DIRECTORY;
+                    attributes &= !FILE_ATTRIBUTE_NORMAL;
+                }
+                if inode.is_symlink() {
+                    attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+                }
+                Ok(PathSecurity {
+                    reparse: inode.is_symlink(),
+                    attributes,
+                })
+            }
+        }
+    }
+
+    /// The `REPARSE_DATA_BUFFER` the WinFsp `get_reparse_point`
+    /// callback returns for the symlink at `unix_path`, written into
+    /// `out`. Returns the number of bytes written, or the raw NTSTATUS
+    /// for the callback.
+    ///
+    /// Overlay-created entries are regular files or directories, never
+    /// symlinks, so only an underlay inode can be a reparse point. A
+    /// non-symlink is `STATUS_NOT_A_REPARSE_POINT`, an absent or
+    /// tombstoned path `STATUS_OBJECT_NAME_NOT_FOUND`, and a buffer
+    /// too small `STATUS_BUFFER_TOO_SMALL`.
+    pub fn reparse_point_path(
+        &self,
+        unix_path: &str,
+        out: &mut [u8],
+    ) -> std::result::Result<u32, i32> {
+        match self.overlay.lookup(unix_path) {
+            OverlayLookup::Deleted => return Err(ntstatus::OBJECT_NAME_NOT_FOUND),
+            OverlayLookup::Hit(_) => return Err(ntstatus::NOT_A_REPARSE_POINT),
+            OverlayLookup::Miss => {}
+        }
+        let inode = self
+            .fs
+            .lookup_path(unix_path)
+            .map_err(|e| ntstatus_for(&e))?;
+        if !inode.is_symlink() {
+            return Err(ntstatus::NOT_A_REPARSE_POINT);
+        }
+        let raw = self
+            .fs
+            .read_symlink_target(&inode)
+            .map_err(|e| ntstatus_for(&e))?;
+        let target =
+            std::str::from_utf8(&raw).map_err(|_| ntstatus::FILE_CORRUPT_ERROR)?;
+        reparse::encode_symlink(target, out)
+    }
+
+    /// Resolve `unix_path` through the underlay, following symlinks
+    /// with the library's `MAXSYMLINKS` loop protection. Returns the
+    /// resolved inode or the raw NTSTATUS for a WinFsp callback: a
+    /// broken target is `STATUS_OBJECT_NAME_NOT_FOUND` and a chain past
+    /// `MAXSYMLINKS` is `STATUS_TOO_MANY_LINKS`.
+    pub fn follow_symlink_path(
+        &self,
+        unix_path: &str,
+    ) -> std::result::Result<fs_erofs::Inode, i32> {
+        if let OverlayLookup::Deleted = self.overlay.lookup(unix_path) {
+            return Err(ntstatus::OBJECT_NAME_NOT_FOUND);
+        }
+        match self.fs.resolve_path(unix_path, true) {
+            Ok(inode) => Ok(inode),
+            Err(fs_erofs::Error::BadInode("symlink loop")) => Err(ntstatus::TOO_MANY_LINKS),
+            Err(e) => Err(ntstatus_for(&e)),
+        }
+    }
+
     /// Mount this filesystem on a Windows drive letter / empty
     /// directory. Blocks until the user presses Ctrl-C.
     ///
@@ -979,6 +1088,98 @@ pub mod ntstatus {
     pub const IO_DEVICE_ERROR: i32 = 0xC000_0185_u32 as i32;
     /// `STATUS_FILE_CORRUPT_ERROR`.
     pub const FILE_CORRUPT_ERROR: i32 = 0xC000_0102_u32 as i32;
+    /// `STATUS_NOT_A_REPARSE_POINT`: the path is not a symlink.
+    pub const NOT_A_REPARSE_POINT: i32 = 0xC000_0275_u32 as i32;
+    /// `STATUS_BUFFER_TOO_SMALL`: the caller's buffer cannot hold the
+    /// whole reparse buffer.
+    pub const BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
+    /// `STATUS_TOO_MANY_LINKS`: resolving a symlink chain expanded
+    /// more than `MAXSYMLINKS` links.
+    pub const TOO_MANY_LINKS: i32 = 0xC000_0265_u32 as i32;
+}
+
+/// The Windows `REPARSE_DATA_BUFFER` for an EROFS symlink, and what the
+/// WinFsp `get_security_by_name` / `get_reparse_point` callbacks report.
+///
+/// Spelled out here, beside [`ntstatus`], so the synthesis is tested
+/// on every host. The WinFsp adapter asserts at compile time that the
+/// tag equals the `windows` crate's `IO_REPARSE_TAG_SYMLINK`.
+pub mod reparse {
+    use super::ntstatus;
+
+    /// `IO_REPARSE_TAG_SYMLINK`.
+    pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    /// `SYMLINK_FLAG_RELATIVE`: the substitute name is relative to
+    /// the directory holding the symlink.
+    pub const SYMLINK_FLAG_RELATIVE: u32 = 1;
+    /// `ReparseTag` + `ReparseDataLength` + `Reserved`.
+    pub const HEADER_SIZE: usize = 8;
+    /// The fixed `SymbolicLinkReparseBuffer` fields before `PathBuffer`.
+    pub const SYMLINK_FIXED_SIZE: usize = 12;
+    /// `HEADER_SIZE` + `SYMLINK_FIXED_SIZE`.
+    pub const FIXED_SIZE: usize = HEADER_SIZE + SYMLINK_FIXED_SIZE;
+
+    /// The UTF-16 substitute and print names for an EROFS symlink
+    /// target, each including its terminating NUL, and whether the
+    /// target is relative.
+    ///
+    /// EROFS paths are Unix paths: a target starting with `/` is
+    /// absolute, and anything else is relative to the symlink's
+    /// directory. Windows wants backslash separators, an NT
+    /// `\??\` prefix on the absolute substitute name, and no prefix
+    /// on the print name.
+    pub fn symlink_names(target: &str) -> (bool, Vec<u16>, Vec<u16>) {
+        let win = target.replace('/', "\\");
+        let (relative, substitute, print) = if let Some(rest) = win.strip_prefix('\\') {
+            (false, format!(r"\??\{rest}"), format!(r"\{rest}"))
+        } else {
+            (true, win.clone(), win)
+        };
+        let with_nul = |s: &str| {
+            s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>()
+        };
+        (relative, with_nul(&substitute), with_nul(&print))
+    }
+
+    /// Write the `REPARSE_DATA_BUFFER` for a symlink target into
+    /// `out`, returning the number of bytes written.
+    ///
+    /// Nothing is written when `out` is too small:
+    /// `Err(ntstatus::BUFFER_TOO_SMALL)` is returned instead.
+    pub fn encode_symlink(target: &str, out: &mut [u8]) -> Result<u32, i32> {
+        let (relative, substitute, print) = symlink_names(target);
+        let sub_bytes = substitute.len() * 2;
+        let print_bytes = print.len() * 2;
+        let path_bytes = sub_bytes + print_bytes;
+        let total = FIXED_SIZE + path_bytes;
+        if out.len() < total {
+            return Err(ntstatus::BUFFER_TOO_SMALL);
+        }
+        out[..total].fill(0);
+        out[0..4].copy_from_slice(&IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+        out[4..6].copy_from_slice(&((SYMLINK_FIXED_SIZE + path_bytes) as u16).to_le_bytes());
+        // Reserved at 6..8 stays zero.
+        out[8..10].copy_from_slice(&0u16.to_le_bytes());
+        out[10..12].copy_from_slice(&(sub_bytes as u16).to_le_bytes());
+        out[12..14].copy_from_slice(&(sub_bytes as u16).to_le_bytes());
+        out[14..16].copy_from_slice(&(print_bytes as u16).to_le_bytes());
+        let flags = if relative { SYMLINK_FLAG_RELATIVE } else { 0 };
+        out[16..20].copy_from_slice(&flags.to_le_bytes());
+        let mut at = FIXED_SIZE;
+        for unit in substitute.iter().chain(print.iter()) {
+            out[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+            at += 2;
+        }
+        Ok(total as u32)
+    }
+}
+
+/// What `get_security_by_name` reports for a path: whether it is a
+/// symlink reparse point, and its Windows file attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathSecurity {
+    pub reparse: bool,
+    pub attributes: u32,
 }
 
 /// The NTSTATUS, as its raw value, that a reader error is returned to
@@ -1123,7 +1324,8 @@ mod winfsp_adapter {
     use widestring::U16CStr;
     use windows::Win32::Foundation::{
         STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST, STATUS_MEDIA_WRITE_PROTECTED,
-        STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT, STATUS_OBJECT_NAME_COLLISION,
+        STATUS_OBJECT_NAME_NOT_FOUND,
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -1324,6 +1526,24 @@ mod winfsp_adapter {
             self.mount.write_mode == WriteMode::ReadOnly
         }
 
+        /// Fill `buffer` with the symlink reparse buffer for
+        /// `file_name`, translating a raw NTSTATUS to `FspError`.
+        fn get_reparse_point_by_path(
+            &self,
+            file_name: &U16CStr,
+            buffer: &mut [u8],
+        ) -> FspResult<u64> {
+            let unix_path =
+                winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let written = self
+                .mount
+                .reparse_point_path(&unix_path, buffer)
+                .map_err(|status| {
+                    winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
+                })?;
+            Ok(written as u64)
+        }
+
         /// `true` if the volume must reject write callbacks. On a
         /// read-only mount we return `STATUS_MEDIA_WRITE_PROTECTED` —
         /// distinct from `INVALID_DEVICE_REQUEST` so apps that probe
@@ -1394,42 +1614,18 @@ mod winfsp_adapter {
             _resolve_reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
         ) -> FspResult<FileSecurity> {
             let unix_path = winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
-            let read_only = self.is_read_only();
-            // Overlay-first lookup. A `Deleted` tombstone hides any
-            // underlay file even if get_security_by_name is the first
-            // touchpoint after a delete.
-            match self.mount.overlay.lookup(&unix_path) {
-                OverlayLookup::Deleted => Err(STATUS_OBJECT_NAME_NOT_FOUND.into()),
-                OverlayLookup::Hit(entry) => {
-                    let attrs = if entry.is_dir() {
-                        let mut a = if read_only {
-                            FILE_ATTRIBUTE_READONLY.0
-                        } else {
-                            FILE_ATTRIBUTE_NORMAL.0
-                        };
-                        a |= FILE_ATTRIBUTE_DIRECTORY.0;
-                        a &= !FILE_ATTRIBUTE_NORMAL.0;
-                        a
-                    } else if read_only {
-                        FILE_ATTRIBUTE_READONLY.0
-                    } else {
-                        FILE_ATTRIBUTE_NORMAL.0
-                    };
-                    Ok(FileSecurity {
-                        reparse: false,
-                        sz_security_descriptor: 0,
-                        attributes: attrs,
-                    })
-                }
-                OverlayLookup::Miss => {
-                    let inode = lookup(self.fs(), &unix_path)?;
-                    Ok(FileSecurity {
-                        reparse: false,
-                        sz_security_descriptor: 0,
-                        attributes: file_attributes(&inode, read_only),
-                    })
-                }
-            }
+            // Overlay-first lookup: a `Deleted` tombstone hides any
+            // underlay file, and an underlay symlink reports
+            // `reparse: true` so WinFsp calls `get_reparse_point`.
+            let sec = self
+                .mount
+                .security_by_name_path(&unix_path)
+                .map_err(|status| winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status)))?;
+            Ok(FileSecurity {
+                reparse: sec.reparse,
+                sz_security_descriptor: 0,
+                attributes: sec.attributes,
+            })
         }
 
         fn open(
@@ -1665,16 +1861,33 @@ mod winfsp_adapter {
         // -----------------------------------------------------------------
         // Reparse-point / symlink support.
         //
-        // We surface symlinks via FILE_ATTRIBUTE_REPARSE_POINT + the
-        // IO_REPARSE_TAG_SYMLINK tag. Implementing the full
-        // `get_reparse_point` callback would require synthesising the
-        // REPARSE_DATA_BUFFER on the wire. Phase 0 keeps this simple
-        // by resolving symlinks within the EROFS layer when explicitly
-        // asked (via `Filesystem::resolve_path`), and otherwise treats
-        // them as opaque entries Explorer can show but not traverse
-        // automatically. A future revision can wire `get_reparse_point`
-        // through if symlink-traversal is needed.
+        // Symlinks are surfaced via FILE_ATTRIBUTE_REPARSE_POINT + the
+        // IO_REPARSE_TAG_SYMLINK tag; `get_security_by_name` reports
+        // `reparse: true` and `get_reparse_point` returns the
+        // REPARSE_DATA_BUFFER built by `Mount::reparse_point_path`.
+        // Windows path resolution then follows the link.
         // -----------------------------------------------------------------
+
+        fn get_reparse_point_by_name(
+            &self,
+            file_name: &U16CStr,
+            is_directory: bool,
+            buffer: &mut [u8],
+        ) -> FspResult<u64> {
+            if is_directory {
+                return Err(STATUS_NOT_A_REPARSE_POINT.into());
+            }
+            self.get_reparse_point_by_path(file_name, buffer)
+        }
+
+        fn get_reparse_point(
+            &self,
+            _context: &Self::FileContext,
+            file_name: &U16CStr,
+            buffer: &mut [u8],
+        ) -> FspResult<u64> {
+            self.get_reparse_point_by_path(file_name, buffer)
+        }
 
         fn set_security(
             &self,
