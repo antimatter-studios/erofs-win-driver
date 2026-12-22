@@ -171,6 +171,9 @@ jobs:
 
       - run: cargo check --locked --no-default-features
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      # The run below leaves `overlay-sidecar` off, and so has no sidecar to
+      # test. This one covers both dismount outputs (#68).
+      - run: cargo test --locked --no-default-features --features overlay-sidecar --test scratch_output_becomes_a_link
       - run: cargo test --locked --no-default-features
 
   # The half that only exists on Windows, and the reason this file is
@@ -296,6 +299,12 @@ jobs:
       - name: cargo check --features mount,service
         shell: pwsh
         run: cargo check --locked --features mount,service --target x86_64-pc-windows-gnullvm
+
+      # Replacing a link, and a file that the mount still has open, is
+      # Windows' own behaviour (#68).
+      - name: a dismount output that becomes a link does not cost the image
+        shell: pwsh
+        run: cargo test --locked --no-default-features --features overlay-sidecar --target x86_64-pc-windows-gnullvm --test scratch_output_becomes_a_link
 
   # THE MATRIX lives in matrix.yml, so the release can run the same matrix
   # against the driver its installer installs (#6). Here it runs against a
