@@ -96,7 +96,7 @@ erofs watch                                  # foreground; logs each arrival
 
 EROFS is **read-only by format design** — the on-disk format has no journal, no allocator, and no rewrite path. The driver presents a writable volume to Windows by capturing every write in an **in-memory overlay layer**; reads consult the overlay first and fall through to the EROFS underlay only on miss.
 
-Three dismount policies decide what happens to the staged writes:
+Three dismount policies decide what happens to the staged writes. A `<PATH>` that is the mounted image, under any spelling or link, or a raw device is refused before anything is mounted:
 
 | Flag | What it does | When to use |
 |---|---|---|

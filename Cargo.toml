@@ -31,6 +31,9 @@ rust-fs-erofs = { path = "../rust-fs-erofs", version = "0.5" }
 # (cheap, cross-platform) so the same handler code wires the foreground
 # `watch` and the WinFsp `mount` Ctrl-C path.
 ctrlc = "3"
+# File identity on Windows and Unix, so that a `--scratch-*` output that is
+# the mounted image is refused however it is spelled. MIT or Unlicense.
+same-file = "1"
 # Optional, enabled via the `overlay-sidecar` feature. Used solely by
 # the `--scratch-sidecar` dismount policy, which serialises the in-
 # memory overlay state to a JSON file for later replay or audit. Kept
