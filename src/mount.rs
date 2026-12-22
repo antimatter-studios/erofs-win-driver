@@ -884,8 +884,29 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         // Overlay precedence at the path itself.
         match overlay.lookup(path) {
             OverlayLookup::Deleted => return Ok(None),
-            OverlayLookup::Hit(OverlayEntry::Created { content, mode, mtime })
-            | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, mtime }) => {
+            OverlayLookup::Hit(OverlayEntry::Modified { content, mode, mtime }) => {
+                // Only the content, mode and mtime were staged. The rest
+                // is still the underlay inode's.
+                let (meta, xattrs) = match fs.lookup_path(path) {
+                    Ok(inode) if inode.is_regular_file() => (
+                        NodeMeta {
+                            mtime,
+                            mtime_nsec: 0,
+                            ..inode_meta(&inode)
+                        },
+                        inode_xattrs(fs, &inode, path, dict)?,
+                    ),
+                    Ok(_) | Err(fs_erofs::Error::NotFound) => (overlay_meta(mtime), Vec::new()),
+                    Err(e) => return Err(anyhow!("read underlay {path}: {e}")),
+                };
+                return Ok(Some(Node::File {
+                    mode,
+                    data: content,
+                    meta,
+                    xattrs,
+                }));
+            }
+            OverlayLookup::Hit(OverlayEntry::Created { content, mode, mtime }) => {
                 return Ok(Some(Node::File {
                     mode,
                     data: content,
