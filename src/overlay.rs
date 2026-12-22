@@ -284,14 +284,20 @@ impl Overlay {
         );
     }
 
-    /// Stage `path` as a brand-new directory.
+    /// Stage `path` as a brand-new directory. Where the underlay is hidden
+    /// it starts empty: entries left beneath it are dropped.
     pub fn create_dir(&self, path: &str, mode: u16) {
-        self.stage_dir(path, mode, None);
+        self.insert_dir(path, mode, None, false);
     }
 
     /// Stage `path` as a directory moved there; `origin` is as for
-    /// [`Overlay::stage_file`].
+    /// [`Overlay::stage_file`]. The entries beneath it stay: they moved
+    /// there with it, and [`Overlay::rename_tree`] dropped any others.
     pub(crate) fn stage_dir(&self, path: &str, mode: u16, origin: Option<String>) {
+        self.insert_dir(path, mode, origin, true);
+    }
+
+    fn insert_dir(&self, path: &str, mode: u16, origin: Option<String>, keep_children: bool) {
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
@@ -299,7 +305,7 @@ impl Overlay {
         lift_recreated_ancestors(&mut map, &mut opaque, &key);
         let under_opaque = has_opaque_ancestor(&opaque, &key);
         let was_opaque = opaque.contains(&key);
-        if was_deleted || under_opaque {
+        if (was_deleted || under_opaque) && !keep_children {
             let prefix = child_prefix(&key);
             map.retain(|k, _| !k.starts_with(&prefix));
             opaque.retain(|o| !o.starts_with(&prefix));
