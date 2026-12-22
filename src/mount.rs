@@ -497,25 +497,35 @@ impl Mount {
 
         // Resolve what the source currently is, overlay first. `origin`
         // is where the underlay has it, for the metadata not staged here.
-        let (content, mode, is_dir, origin) = match self.overlay.lookup(&from_key) {
+        // `mtime` moves with it: a rename is not a modification.
+        let (content, mode, mtime, is_dir, origin) = match self.overlay.lookup(&from_key) {
             OverlayLookup::Hit(OverlayEntry::Created {
                 content,
                 mode,
+                mtime,
+                mtime_nsec,
                 origin,
+            }) => (content, mode, (mtime, mtime_nsec), false, origin),
+            OverlayLookup::Hit(OverlayEntry::Modified {
+                content,
+                mode,
+                mtime,
+            }) => (content, mode, (mtime, 0), false, Some(from_key.clone())),
+            // `rename_tree` moves a directory's own entry, mtime and
+            // origin included.
+            OverlayLookup::Hit(OverlayEntry::CreatedDir {
+                mode,
+                mtime,
+                mtime_nsec,
                 ..
-            }) => (content, mode, false, origin),
-            OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => {
-                (content, mode, false, Some(from_key.clone()))
-            }
-            // `rename_tree` moves a directory's own entry, origin included.
-            OverlayLookup::Hit(OverlayEntry::CreatedDir { mode, .. }) => {
-                (Vec::new(), mode, true, None)
-            }
+            }) => (Vec::new(), mode, (mtime, mtime_nsec), true, None),
             OverlayLookup::Hit(OverlayEntry::Deleted) | OverlayLookup::Deleted => {
                 return Err("rename: source not found");
             }
             OverlayLookup::Miss => match self.fs.lookup_path(&from_key) {
-                Ok(inode) if inode.is_dir() => (Vec::new(), inode.mode, true, None),
+                Ok(inode) if inode.is_dir() => {
+                    (Vec::new(), inode.mode, inode_mtime(&inode), true, None)
+                }
                 Ok(inode) if inode.is_regular_file() => {
                     let mut buf = vec![0u8; inode.size as usize];
                     if !buf.is_empty() {
@@ -523,7 +533,13 @@ impl Mount {
                             .read_file(&inode, 0, &mut buf)
                             .map_err(|_| "rename: underlay read error")?;
                     }
-                    (buf, inode.mode, false, Some(from_key.clone()))
+                    (
+                        buf,
+                        inode.mode,
+                        inode_mtime(&inode),
+                        false,
+                        Some(from_key.clone()),
+                    )
                 }
                 Ok(_) => return Err("rename: unsupported source file type"),
                 Err(fs_erofs::Error::NotFound) => return Err("rename: source not found"),
@@ -549,7 +565,7 @@ impl Mount {
                 // root, not the underlay children beneath it.
                 tombstone_underlay_prefix(&self.fs, &self.overlay, &to_key)?;
             }
-            self.overlay.stage_file(&to_key, content, mode, origin);
+            self.overlay.stage_file(&to_key, content, mode, mtime, origin);
             self.overlay.delete(&from_key);
             return Ok(());
         }
@@ -580,15 +596,20 @@ impl Mount {
                 format!("{from_key}/{rel}")
             };
             match node {
-                StagedNode::Dir(dir_mode) => {
+                StagedNode::Dir { mode, mtime } => {
                     self.overlay
-                        .stage_dir(&dest_path, dir_mode, Some(old_path.clone()));
+                        .stage_dir(&dest_path, mode, mtime, Some(old_path.clone()));
                 }
-                StagedNode::File { content, mode: file_mode } => {
+                StagedNode::File {
+                    content,
+                    mode,
+                    mtime,
+                } => {
                     self.overlay.stage_file(
                         &dest_path,
                         content,
-                        file_mode,
+                        mode,
+                        mtime,
                         Some(old_path.clone()),
                     );
                 }
@@ -749,8 +770,20 @@ impl Mount {
 /// One node read from the underlay during a directory rename, ready to
 /// be staged in the overlay at the destination.
 enum StagedNode {
-    Dir(u16),
-    File { content: Vec<u8>, mode: u16 },
+    Dir {
+        mode: u16,
+        mtime: (u64, u32),
+    },
+    File {
+        content: Vec<u8>,
+        mode: u16,
+        mtime: (u64, u32),
+    },
+}
+
+/// The modification time of an underlay inode, in seconds and nanoseconds.
+fn inode_mtime(inode: &fs_erofs::Inode) -> (u64, u32) {
+    (inode.mtime, inode.mtime_nsec)
 }
 
 /// Collect the visible underlay subtree at `path` into `out` as
@@ -774,7 +807,13 @@ fn collect_underlay_subtree(
         Err(_) => return Err("rename: underlay lookup error"),
     };
     if inode.is_dir() {
-        out.push((rel.to_string(), StagedNode::Dir(inode.mode)));
+        out.push((
+            rel.to_string(),
+            StagedNode::Dir {
+                mode: inode.mode,
+                mtime: inode_mtime(&inode),
+            },
+        ));
         let children = fs
             .read_dir(&inode)
             .map_err(|_| "rename: underlay directory read error")?;
@@ -807,6 +846,7 @@ fn collect_underlay_subtree(
             StagedNode::File {
                 content,
                 mode: inode.mode,
+                mtime: inode_mtime(&inode),
             },
         ));
         return Ok(());
@@ -991,11 +1031,12 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         fs: &Filesystem,
         origin: Option<&str>,
         is_dir: bool,
-        mtime: u64,
+        (mtime, mtime_nsec): (u64, u32),
         dict: &[fs_erofs::xattr::XattrLongPrefix],
     ) -> Result<(NodeMeta, Vec<XattrSpec>)> {
         let defaults = NodeMeta {
             mtime,
+            mtime_nsec,
             ..NodeMeta::default()
         };
         let Some(origin) = origin else {
@@ -1005,7 +1046,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             Ok(inode) if inode.is_dir() == is_dir && (is_dir || inode.is_regular_file()) => Ok((
                 NodeMeta {
                     mtime,
-                    mtime_nsec: 0,
+                    mtime_nsec,
                     ..inode_meta(&inode)
                 },
                 inode_xattrs(fs, &inode, origin, dict)?,
@@ -1025,7 +1066,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         match overlay.lookup(path) {
             OverlayLookup::Deleted => return Ok(None),
             OverlayLookup::Hit(OverlayEntry::Modified { content, mode, mtime }) => {
-                let (meta, xattrs) = staged_meta(fs, Some(path), false, mtime, dict)?;
+                let (meta, xattrs) = staged_meta(fs, Some(path), false, (mtime, 0), dict)?;
                 return Ok(Some(Node::File {
                     mode,
                     data: content,
@@ -1037,9 +1078,10 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 content,
                 mode,
                 mtime,
+                mtime_nsec,
                 origin,
             }) => {
-                let (meta, xattrs) = staged_meta(fs, origin.as_deref(), false, mtime, dict)?;
+                let (meta, xattrs) = staged_meta(fs, origin.as_deref(), false, (mtime, mtime_nsec), dict)?;
                 return Ok(Some(Node::File {
                     mode,
                     data: content,
@@ -1050,9 +1092,10 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             OverlayLookup::Hit(OverlayEntry::CreatedDir {
                 mode,
                 mtime,
+                mtime_nsec,
                 origin,
             }) => {
-                let (meta, xattrs) = staged_meta(fs, origin.as_deref(), true, mtime, dict)?;
+                let (meta, xattrs) = staged_meta(fs, origin.as_deref(), true, (mtime, mtime_nsec), dict)?;
                 let mut entries: BTreeMap<String, Node> = BTreeMap::new();
                 for (leaf, _) in overlay.iter_dir(path) {
                     let child_path = if path == "/" {
@@ -1623,7 +1666,7 @@ mod winfsp_adapter {
         info.reparse_tag = 0;
         info.file_size = entry.content().map(|c| c.len() as u64).unwrap_or(0);
         info.allocation_size = (info.file_size + 4095) & !4095;
-        let ft = unix_to_filetime(erofs_seconds(entry.mtime()), 0);
+        let ft = unix_to_filetime(erofs_seconds(entry.mtime()), entry.mtime_nsec());
         info.creation_time = ft;
         info.last_access_time = ft;
         info.last_write_time = ft;
