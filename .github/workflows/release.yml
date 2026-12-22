@@ -308,9 +308,9 @@ jobs:
           [ -n "$TAG" ] || { echo "::error::a manual run needs the tag input"; exit 1; }
           ls -l dist
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease --latest=false
           else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease --latest=false
           fi
           gh release upload "$TAG" dist/*-Setup.exe dist/*.msi installer/RELEASE-CHECKLIST.md \
             --repo "$GITHUB_REPOSITORY" --clobber

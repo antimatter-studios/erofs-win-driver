@@ -20,7 +20,7 @@ The Windows-driver scaffolding (SCM service, disk-arrival watcher, WinFsp.Launch
 
 ## Status
 
-Currently in development; first release pending.
+Released as a pre-release: [v0.1.0](https://github.com/antimatter-studios/erofs-win-driver/releases/tag/v0.1.0).
 
 - [x] CLI: `info`, `ls`, `cat`, `watch`, `service`, `mount`
 - [x] MBR/GPT partition parsing (via the skeleton's `partition` module)
@@ -35,11 +35,14 @@ Currently in development; first release pending.
 - [x] **x64 + arm64 Setup.exe** built per release tag by GH Actions (`.github/workflows/release.yml`)
 - [x] 31 tests passing (8 backend + 14 overlay unit + 9 integration)
 
+Shipped in v0.1.0:
+
+- [x] First versioned release (`v0.1.0`, pre-release)
+- [x] Runtime testing on Windows x64 with WinFsp installed: the release workflow installs the x64 installer silently on a Windows runner and runs the matrix against the installed driver. The real-device checks in [`installer/RELEASE-CHECKLIST.md`](./installer/RELEASE-CHECKLIST.md) are still to be done by hand
+
 Not yet shipped:
 
-- [ ] First versioned release (`v0.1.0`)
-- [ ] winget submission (manifests staged at [`winget/`](./winget/))
-- [ ] Runtime testing on a Windows host with WinFsp installed (development happens on macOS; the Windows mount path compiles cleanly cross-target but hasn't been smoke-tested on real Windows yet — contributors with Windows 11 + WinFsp welcomed)
+- [ ] winget submission (manifests staged at [`winget/`](./winget/); the first version is submitted by hand)
 
 Out of scope (intentionally):
 
@@ -232,7 +235,7 @@ This requires WinFsp installed and runs only on Windows. (The `--ignored` test c
 - **Overlay is in-memory**. Large writes (multi-GB) can OOM. Use `--scratch-rebuild` and provision RAM accordingly.
 - **No multi-device WRITER**. The `rust-fs-erofs` library reads multi-device images correctly, but the bundled `mkfs_erofs` doesn't emit them yet (upstream `mkfs.erofs --blobdev` is broken in 1.9 — we're waiting on the fix to validate against an oracle).
 - **Right-click verb caveat**: opening an `.img` containing multiple partitions via "Mount as erofs" mounts only the first detected EROFS partition. Use the CLI with `--part N` for partition selection.
-- **Windows runtime testing pending**: development happens on macOS where the cross-platform paths are exercised. The actual WinFsp-on-Windows mount path is compile-clean but hasn't been smoke-tested on a real Windows host yet. Contributors with a WinFsp-equipped Windows 11 box welcomed.
+- **No real-device testing yet**: CI mounts images through WinFsp on x64 Windows runners. A physical disk, the auto-mount service across a reboot, and an arm64 mount have not been checked.
 
 ## License
 
