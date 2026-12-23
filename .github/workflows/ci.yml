@@ -169,6 +169,11 @@ jobs:
       - name: no identity value is a sibling driver's
         run: python3 ../winfsp-fs-skeleton/scripts/check-identity.py .
 
+      # A pin on an unmerged pull request builds until its branch is
+      # force-pushed; then no job and no tag can (btrfs-win-driver#45).
+      - name: the skeleton pin is on the skeleton's main or a tag
+        run: bash scripts/check-skeleton-pin.sh
+
       - run: cargo check --locked --no-default-features
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       # The run below leaves `overlay-sidecar` off, and so has no sidecar to
