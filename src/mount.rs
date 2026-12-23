@@ -416,6 +416,52 @@ impl Mount {
         Ok(())
     }
 
+    /// Overwrite `unix_path` through the overlay: what the WinFsp
+    /// `overwrite` callback calls, outside the adapter so it is tested
+    /// on every host. Returns the allocation size to report for the
+    /// file, or a raw NTSTATUS.
+    ///
+    /// An overwrite empties the file and keeps its mode.
+    /// `allocation_size` is space the caller wants set aside, not a
+    /// length, so it never becomes content: the overlay grows in memory
+    /// as the file is written, and the request is only reported back,
+    /// rounded up to 4 KiB.
+    pub fn overwrite_path(
+        &self,
+        unix_path: &str,
+        allocation_size: u64,
+    ) -> std::result::Result<u64, i32> {
+        const ALLOCATION_UNIT: u64 = 4096;
+        if self.write_mode == WriteMode::ReadOnly {
+            return Err(ntstatus::MEDIA_WRITE_PROTECTED);
+        }
+        let mode = match self.overlay.lookup(unix_path) {
+            OverlayLookup::Hit(
+                OverlayEntry::Created { mode, .. } | OverlayEntry::Modified { mode, .. },
+            ) => mode,
+            OverlayLookup::Hit(OverlayEntry::CreatedDir { .. }) => {
+                return Err(ntstatus::INVALID_DEVICE_REQUEST)
+            }
+            OverlayLookup::Hit(OverlayEntry::Deleted) | OverlayLookup::Deleted => {
+                return Err(ntstatus::OBJECT_NAME_NOT_FOUND)
+            }
+            OverlayLookup::Miss => {
+                let inode = self
+                    .fs
+                    .lookup_path(unix_path)
+                    .map_err(|e| ntstatus_for(&e))?;
+                if !inode.is_regular_file() {
+                    return Err(ntstatus::INVALID_DEVICE_REQUEST);
+                }
+                inode.mode
+            }
+        };
+        self.overlay.write_file(unix_path, Vec::new(), mode);
+        Ok(allocation_size
+            .checked_next_multiple_of(ALLOCATION_UNIT)
+            .unwrap_or(u64::MAX - (ALLOCATION_UNIT - 1)))
+    }
+
     /// Rename `from` to `to` through the overlay and underlay, moving
     /// a directory's whole subtree. Mirrors the WinFsp `rename`
     /// callback's precedence rules for tests and other cross-platform
@@ -1154,6 +1200,8 @@ pub mod ntstatus {
     /// `STATUS_TOO_MANY_LINKS`: resolving a symlink chain expanded
     /// more than `MAXSYMLINKS` links.
     pub const TOO_MANY_LINKS: i32 = 0xC000_0265_u32 as i32;
+    /// `STATUS_MEDIA_WRITE_PROTECTED`: the volume is mounted read-only.
+    pub const MEDIA_WRITE_PROTECTED: i32 = 0xC000_00A2_u32 as i32;
 }
 
 /// The Windows `REPARSE_DATA_BUFFER` for an EROFS symlink, and what the
@@ -1549,6 +1597,7 @@ mod winfsp_adapter {
         assert!(STATUS_INVALID_DEVICE_REQUEST.0 == super::ntstatus::INVALID_DEVICE_REQUEST);
         assert!(STATUS_IO_DEVICE_ERROR.0 == super::ntstatus::IO_DEVICE_ERROR);
         assert!(STATUS_FILE_CORRUPT_ERROR.0 == super::ntstatus::FILE_CORRUPT_ERROR);
+        assert!(STATUS_MEDIA_WRITE_PROTECTED.0 == super::ntstatus::MEDIA_WRITE_PROTECTED);
     };
 
     /// Look up a path in the wrapped EROFS volume, mapping any failure
@@ -2134,18 +2183,15 @@ mod winfsp_adapter {
             _extra_buffer: Option<&[u8]>,
             file_info: &mut FileInfo,
         ) -> FspResult<()> {
-            self.ensure_writable()?;
-            if context.is_dir {
-                return Err(STATUS_INVALID_DEVICE_REQUEST.into());
-            }
-            // Equivalent to truncate-to-zero. Allocation hint is
-            // honoured as a content pre-allocation but kept all-zero.
-            let buf = vec![0u8; allocation_size.min(0) as usize];
-            self.mount
-                .overlay
-                .write_file(&context.unix_path, buf, 0o100644);
+            let allocated = self
+                .mount
+                .overwrite_path(&context.unix_path, allocation_size)
+                .map_err(|status| {
+                    winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
+                })?;
             if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&context.unix_path) {
                 populate_overlay_file_info(&entry, file_info, self.is_read_only());
+                file_info.allocation_size = allocated;
             }
             Ok(())
         }
