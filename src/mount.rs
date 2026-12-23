@@ -670,9 +670,9 @@ impl Mount {
 
         self.overlay.rename_tree(&from_key, &to_key)?;
         if dest_exists {
-            // After the destination overlay subtree is gone, tombstone
-            // the destination's underlay children; staging the source
-            // below overwrites these where the two trees share a name.
+            // What is staged below the destination now moved there with the
+            // source, and stays. Staging the source's underlay files below
+            // overwrites the tombstones where the two trees share a name.
             tombstone_underlay_prefix(&self.fs, &self.overlay, &to_key)?;
         }
         let staged_empty = staged.is_empty();
@@ -954,7 +954,8 @@ fn collect_underlay_subtree(
 
 /// Tombstone every underlay child beneath `path` so a destination
 /// directory being replaced does not leak its old underlay children
-/// through the new root entry.
+/// through the new root entry. What the overlay holds beneath `path` is
+/// the replacement's and is kept.
 fn tombstone_underlay_prefix(
     fs: &Filesystem,
     overlay: &Overlay,
@@ -980,7 +981,7 @@ fn tombstone_underlay_prefix(
             Err(_) => continue,
         };
         let child_path = format!("{path}/{name}");
-        overlay.delete(&child_path);
+        overlay.hide_underlay(&child_path);
         tombstone_underlay_prefix(fs, overlay, &child_path)?;
     }
     Ok(())
