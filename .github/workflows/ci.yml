@@ -188,6 +188,10 @@ jobs:
       # test. This one covers both dismount outputs (#68).
       - run: cargo test --locked --no-default-features --features overlay-sidecar --test scratch_output_becomes_a_link
       - run: cargo test --locked --no-default-features
+      # The steps above lint nothing behind `overlay-sidecar`, and test one file
+      # of it. These two test and lint all of it (#71).
+      - run: cargo test --locked --no-default-features --features overlay-sidecar
+      - run: cargo clippy --locked --no-default-features --features overlay-sidecar --all-targets -- -D warnings
 
   # The half that only exists on Windows, and the reason this file is
   # worth its runtime.
