@@ -165,13 +165,15 @@ impl Overlay {
     /// A tombstone on any ancestor hides every descendant too: deleting
     /// `/dir` removes `/dir/child` from the underlay view even though
     /// the underlay still carries the child.
+    /// A file on any ancestor does the same, because a file has nothing
+    /// beneath it, whatever directory the underlay has at its path.
     pub fn lookup(&self, path: &str) -> OverlayLookup {
         let key = normalize_path(path);
         let map = self.entries.read().expect("overlay lock poisoned");
         if matches!(map.get(&key), Some(OverlayEntry::Deleted)) {
             return OverlayLookup::Deleted;
         }
-        if has_deleted_ancestor(&map, &key) {
+        if has_non_dir_ancestor(&map, &key) {
             return OverlayLookup::Deleted;
         }
         if let Some(entry) = map.get(&key) {
@@ -362,7 +364,7 @@ impl Overlay {
         let map = self.entries.read().expect("overlay lock poisoned");
         let opaque = self.opaque_dirs.read().expect("overlay lock poisoned");
         if matches!(map.get(&dir_key), Some(OverlayEntry::Deleted))
-            || has_deleted_ancestor(&map, &dir_key)
+            || has_non_dir_ancestor(&map, &dir_key)
         {
             return Vec::new();
         }
@@ -381,10 +383,10 @@ impl Overlay {
                 // Either the dir itself, or a deeper grandchild — skip.
                 continue;
             }
-            // A tombstoned ancestor (including the directory itself)
+            // A tombstoned or file ancestor (including `dir` itself)
             // hides the entry; a tombstone directly on `k` is
             // returned so the caller can drop an underlay name.
-            if has_deleted_ancestor(&map, k) {
+            if has_non_dir_ancestor(&map, k) {
                 continue;
             }
             out.push((leaf.to_string(), v.clone()));
@@ -419,12 +421,13 @@ fn child_prefix(key: &str) -> String {
     }
 }
 
-/// True if any proper ancestor of `key` carries a `Deleted` tombstone.
-fn has_deleted_ancestor(map: &BTreeMap<String, OverlayEntry>, key: &str) -> bool {
+/// True if any proper ancestor of `key` is staged as something that has
+/// nothing beneath it: a `Deleted` tombstone or a file.
+fn has_non_dir_ancestor(map: &BTreeMap<String, OverlayEntry>, key: &str) -> bool {
     let mut start = 1;
     while let Some(pos) = key[start..].find('/') {
         let end = start + pos;
-        if matches!(map.get(&key[..end]), Some(OverlayEntry::Deleted)) {
+        if matches!(map.get(&key[..end]), Some(entry) if !entry.is_dir()) {
             return true;
         }
         start = end + 1;
