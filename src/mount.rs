@@ -187,9 +187,9 @@ impl Mount {
         };
         let found: Vec<usize> = (1..=parts.len())
             .filter(|n| {
-                parts[n - 1]
-                    .start_lba
-                    .checked_mul(512)
+                let p = &parts[n - 1];
+                p.start_lba
+                    .checked_mul(p.sector_size)
                     .is_some_and(|base| holds_erofs(src.as_ref(), base))
             })
             .collect();
