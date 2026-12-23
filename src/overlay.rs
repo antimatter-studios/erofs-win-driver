@@ -561,7 +561,7 @@ fn proper_ancestors(key: &str) -> Vec<String> {
     out
 }
 
-/// When `key` is created below a deleted or opaque ancestor, recreate
+/// When `key` is created or moved below a deleted or opaque ancestor, recreate
 /// the hidden ancestors as opaque overlay directories so the new path is
 /// reachable while the old underlay subtree stays hidden.
 fn lift_recreated_ancestors(
@@ -621,6 +621,10 @@ fn rename_subtree_locked(
     if to.starts_with(&from_prefix) || from.starts_with(&to_prefix) {
         return Err("rename: source and destination overlap");
     }
+
+    // A deleted parent of the destination is recreated, as it is for a
+    // creation there: its tombstone would hide everything moved below it.
+    lift_recreated_ancestors(map, opaque, to);
 
     // Replace anything already staged at the destination.
     let was_deleted = matches!(map.get(to), Some(OverlayEntry::Deleted));
