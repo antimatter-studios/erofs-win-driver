@@ -47,6 +47,13 @@ pub enum OverlayEntry {
         content: Vec<u8>,
         mode: u16,
         mtime: u64,
+        /// The underlay path of a moved file, which a rebuild takes the
+        /// ownership and xattrs from. `None` for a new file.
+        #[cfg_attr(
+            feature = "overlay-sidecar",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        origin: Option<String>,
     },
     /// File from the underlay, modified in the overlay. We always store
     /// the FULL post-modification content so subsequent reads / writes
@@ -62,8 +69,18 @@ pub enum OverlayEntry {
     /// `STATUS_OBJECT_NAME_NOT_FOUND` even if the underlay still has an
     /// entry at this path.
     Deleted,
-    /// Directory created in the overlay (no underlay counterpart).
-    CreatedDir { mode: u16, mtime: u64 },
+    /// Directory the overlay holds in its own right: created there, or
+    /// moved there.
+    CreatedDir {
+        mode: u16,
+        mtime: u64,
+        /// As for `Created`.
+        #[cfg_attr(
+            feature = "overlay-sidecar",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        origin: Option<String>,
+    },
 }
 
 impl OverlayEntry {
@@ -215,12 +232,20 @@ impl Overlay {
                 mode,
                 mtime,
             },
+            // A write to a moved file does not change where it came from.
+            Some(OverlayEntry::Created { origin, .. }) => OverlayEntry::Created {
+                content,
+                mode,
+                mtime,
+                origin: origin.clone(),
+            },
             // Brand-new file: the rebuild path emits it as a fresh inode
             // rather than carrying over an underlay one.
             _ => OverlayEntry::Created {
                 content,
                 mode,
                 mtime,
+                origin: None,
             },
         };
         map.insert(key, entry);
@@ -231,6 +256,18 @@ impl Overlay {
     /// entry — a path that was previously Deleted then created again
     /// becomes Created (the tombstone is lifted).
     pub fn create_file(&self, path: &str, content: Vec<u8>, mode: u16) {
+        self.stage_file(path, content, mode, None);
+    }
+
+    /// Stage `path` as a file moved there. `origin` is the underlay path
+    /// it had, or `None` for one the underlay never held.
+    pub(crate) fn stage_file(
+        &self,
+        path: &str,
+        content: Vec<u8>,
+        mode: u16,
+        origin: Option<String>,
+    ) {
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
@@ -242,12 +279,19 @@ impl Overlay {
                 content,
                 mode,
                 mtime: now_seconds(),
+                origin,
             },
         );
     }
 
     /// Stage `path` as a brand-new directory.
     pub fn create_dir(&self, path: &str, mode: u16) {
+        self.stage_dir(path, mode, None);
+    }
+
+    /// Stage `path` as a directory moved there; `origin` is as for
+    /// [`Overlay::stage_file`].
+    pub(crate) fn stage_dir(&self, path: &str, mode: u16, origin: Option<String>) {
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
@@ -265,6 +309,7 @@ impl Overlay {
             OverlayEntry::CreatedDir {
                 mode,
                 mtime: now_seconds(),
+                origin,
             },
         );
         if was_deleted || under_opaque || was_opaque {
@@ -487,6 +532,7 @@ fn lift_recreated_ancestors(
                 OverlayEntry::CreatedDir {
                     mode: 0o040755,
                     mtime: now_seconds(),
+                    origin: None,
                 },
             );
         } else if map.get(ancestor).is_none() {
@@ -495,6 +541,7 @@ fn lift_recreated_ancestors(
                 OverlayEntry::CreatedDir {
                     mode: 0o040755,
                     mtime: now_seconds(),
+                    origin: None,
                 },
             );
         }
@@ -550,7 +597,7 @@ fn rename_subtree_locked(
             format!("{to}/{}", &old_key[from_prefix.len()..])
         };
         // The underlay file at the new path, if there is one, is not the
-        // file this entry modified.
+        // file this entry modified. That one is at the old path.
         let entry = match entry {
             OverlayEntry::Modified {
                 content,
@@ -560,6 +607,7 @@ fn rename_subtree_locked(
                 content,
                 mode,
                 mtime,
+                origin: Some(old_key.clone()),
             },
             other => other,
         };
@@ -814,6 +862,7 @@ mod tests {
             content: vec![1, 2, 3],
             mode: 0o100644,
             mtime: 42,
+            origin: None,
         };
         assert_eq!(c.content(), Some(&[1u8, 2, 3][..]));
         assert_eq!(c.mode(), 0o100644);
@@ -824,6 +873,7 @@ mod tests {
         let d = OverlayEntry::CreatedDir {
             mode: 0o040755,
             mtime: 7,
+            origin: None,
         };
         assert!(d.is_dir());
         assert_eq!(d.content(), None);
