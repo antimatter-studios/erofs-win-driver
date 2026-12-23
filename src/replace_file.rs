@@ -4,19 +4,18 @@
 //! the mounted image, and opening it to write would truncate the image.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-/// Make `path` a new file holding `bytes`.
+/// Make `path` a new file holding what `write` writes.
 ///
-/// The bytes go to a new file in the same directory, which is then renamed
-/// over `path`. A link there is replaced and what it points to is left alone.
+/// It writes to a new file in the same directory, which is then renamed over
+/// `path`. A link there is replaced and what it points to is left alone.
 /// On an error, whatever was at `path` is still there and whole.
-pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace_with(path, |file| file.write_all(bytes))
-}
-
-fn replace_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn replace_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     // The path itself, not what a link there points to.
     let permissions = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -73,6 +72,11 @@ fn create_beside(path: &Path) -> io::Result<(PathBuf, File)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        replace_with(path, |file| file.write_all(bytes))
+    }
 
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(dir)

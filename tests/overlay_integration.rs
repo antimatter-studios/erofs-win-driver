@@ -314,7 +314,7 @@ fn dismount_rebuild_round_trip_preserves_unchanged_files() {
 
 
 fn build_rename_image() -> Vec<u8> {
-    fn file(data: &[u8]) -> Node {
+    fn file(data: &[u8]) -> Node<'static> {
         Node::File {
             mode: DEFAULT_FILE_MODE,
             data: data.to_vec(),

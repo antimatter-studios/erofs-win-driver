@@ -20,6 +20,8 @@
 //! no verbatim copies of winfsp-rs example filesystems or erofs-utils.
 
 use anyhow::{anyhow, bail, Context, Result};
+#[cfg(feature = "overlay-sidecar")]
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,7 +31,7 @@ use winfsp_fs_skeleton::device::{BlockSource, FileSource};
 use winfsp_fs_skeleton::partition;
 
 use crate::overlay::{normalize_path, Overlay, OverlayEntry, OverlayLookup};
-use crate::replace_file::replace_file;
+use crate::replace_file::replace_with;
 
 /// A `BlockRead` shim that:
 ///   - Forwards every read into a `FileSource` (sector-aligned raw-disk
@@ -769,11 +771,15 @@ fn run_impl(mount: Mount, mount_point: &str) -> Result<()> {
 #[cfg(feature = "overlay-sidecar")]
 fn write_sidecar(overlay: &Overlay, path: &Path) -> Result<()> {
     let snap = overlay.snapshot();
-    let json =
-        serde_json::to_vec_pretty(&snap).map_err(|e| anyhow!("serialise overlay snapshot: {e}"))?;
-    replace_file(path, &json)
-        .with_context(|| format!("write overlay sidecar to {}", path.display()))?;
-    Ok(())
+    // Written as it is produced. The JSON is several times the size of the
+    // staged content, and the process ends, with every staged change, when
+    // memory has no room for all of it (#115).
+    replace_with(path, |file| {
+        let mut out = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut out, &snap)?;
+        out.flush()
+    })
+    .with_context(|| format!("write overlay sidecar to {}", path.display()))
 }
 
 #[cfg(not(feature = "overlay-sidecar"))]
@@ -791,7 +797,7 @@ fn write_sidecar(_overlay: &Overlay, path: &Path) -> Result<()> {
 /// inherited from the underlay's superblock so the rebuilt image keeps
 /// the same on-disk geometry.
 pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Result<()> {
-    use fs_erofs::mkfs::{build_image_with, BuildOptions, Node, NodeMeta, XattrSpec};
+    use fs_erofs::mkfs::{build_image_to, BuildOptions, Content, Node, NodeMeta, XattrSpec};
     use fs_erofs::xattr::{ns, resolve_full_name, EROFS_XATTR_LONG_PREFIX};
     use std::collections::BTreeMap;
 
@@ -890,12 +896,12 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         }
     }
 
-    fn build_node(
-        fs: &Filesystem,
+    fn build_node<'a>(
+        fs: &'a Filesystem,
         overlay: &Overlay,
         path: &str,
         dict: &[fs_erofs::xattr::XattrLongPrefix],
-    ) -> Result<Option<Node>> {
+    ) -> Result<Option<Node<'a>>> {
         // Overlay precedence at the path itself.
         match overlay.lookup(path) {
             OverlayLookup::Deleted => return Ok(None),
@@ -1006,14 +1012,19 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         if inode.is_regular_file() {
             let meta = inode_meta(&inode);
             let xattrs = inode_xattrs(fs, &inode, path, dict)?;
-            let mut buf = vec![0u8; inode.size as usize];
-            if !buf.is_empty() {
-                fs.read_file(&inode, 0, &mut buf)
-                    .map_err(|e| anyhow!("read underlay file at {path}: {e}"))?;
-            }
-            return Ok(Some(Node::File {
-                mode: inode.mode,
-                data: buf,
+            let mode = inode.mode;
+            let size = inode.size;
+            let path = path.to_string();
+            return Ok(Some(Node::StreamedFile {
+                mode,
+                content: Content::new(size, move || {
+                    Ok(UnderlayReader {
+                        fs,
+                        inode,
+                        path,
+                        offset: 0,
+                    })
+                }),
                 meta,
                 xattrs,
             }));
@@ -1079,11 +1090,40 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         xattr_prefixes: dict,
         ..BuildOptions::default()
     };
-    let bytes = build_image_with(root, blkszbits, options)
-        .map_err(|e| anyhow!("rebuild EROFS image: {e}"))?;
-    replace_file(out_path, &bytes)
-        .with_context(|| format!("write rebuilt image to {}", out_path.display()))?;
-    Ok(())
+    // Written as it is produced: the process ends, with every staged change,
+    // when memory has no room for a whole image (#115).
+    replace_with(out_path, |file| {
+        build_image_to(root, blkszbits, options, file)
+            .map(|_length| ())
+            .map_err(|e| std::io::Error::other(format!("rebuild EROFS image: {e}")))
+    })
+    .with_context(|| format!("write rebuilt image to {}", out_path.display()))
+}
+
+/// Reads a file of the image from its start, a buffer at a time, so that a
+/// rebuild never holds a whole one.
+struct UnderlayReader<'a> {
+    fs: &'a Filesystem,
+    inode: fs_erofs::Inode,
+    path: String,
+    offset: u64,
+}
+
+impl std::io::Read for UnderlayReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.inode.size - self.offset;
+        let count = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
+        if count == 0 {
+            return Ok(0);
+        }
+        self.fs
+            .read_file(&self.inode, self.offset, &mut buf[..count])
+            .map_err(|e| {
+                std::io::Error::other(format!("read underlay file at {}: {e}", self.path))
+            })?;
+        self.offset += count as u64;
+        Ok(count)
+    }
 }
 
 // ---------------------------------------------------------------------------
