@@ -28,8 +28,67 @@
 //! code below is independently written from the design doc; no
 //! adaptation of overlayfs / unionfs / fuse-overlayfs source.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
+use std::collections::{BTreeMap, BTreeSet, TryReserveError};
+use std::ops::Deref;
+use std::sync::{Arc, RwLock};
+
+/// A staged file's content, shared by every clone.
+///
+/// Cloning it copies no bytes, so a look at a staged file costs the same
+/// whatever its size (#113). It reads as a `[u8]`; a caller that needs bytes
+/// of its own asks for them with [`FileContent::try_to_vec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileContent(Arc<Vec<u8>>);
+
+impl FileContent {
+    /// A copy of the content, for a caller that changes or keeps it.
+    ///
+    /// # Errors
+    ///
+    /// When the allocator refuses the copy. `to_vec` would end the process,
+    /// and the staged changes with it.
+    pub fn try_to_vec(&self) -> Result<Vec<u8>, TryReserveError> {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(self.len())?;
+        copy.extend_from_slice(self);
+        Ok(copy)
+    }
+}
+
+impl Deref for FileContent {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for FileContent {
+    fn from(content: Vec<u8>) -> Self {
+        Self(Arc::new(content))
+    }
+}
+
+impl PartialEq<Vec<u8>> for FileContent {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        *self.0 == *other
+    }
+}
+
+/// Written as the plain bytes, as the sidecar always has.
+#[cfg(feature = "overlay-sidecar")]
+impl serde::Serialize for FileContent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "overlay-sidecar")]
+impl<'de> serde::Deserialize<'de> for FileContent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(Self::from)
+    }
+}
 
 /// Per-path overlay state. Each variant carries the full bytes / metadata
 /// the read-side callbacks need so a `Hit` is self-contained — neither
@@ -43,7 +102,7 @@ use std::sync::RwLock;
 pub enum OverlayEntry {
     /// File created in the overlay (no underlay counterpart).
     Created {
-        content: Vec<u8>,
+        content: FileContent,
         mode: u16,
         mtime: u64,
     },
@@ -52,7 +111,7 @@ pub enum OverlayEntry {
     /// don't have to consult the underlay again. The original underlay
     /// inode is unaffected.
     Modified {
-        content: Vec<u8>,
+        content: FileContent,
         mode: u16,
         mtime: u64,
     },
@@ -82,7 +141,7 @@ impl OverlayEntry {
     pub fn content(&self) -> Option<&[u8]> {
         match self {
             OverlayEntry::Created { content, .. } | OverlayEntry::Modified { content, .. } => {
-                Some(content.as_slice())
+                Some(content)
             }
             OverlayEntry::Deleted | OverlayEntry::CreatedDir { .. } => None,
         }
@@ -167,6 +226,8 @@ impl Overlay {
     /// the underlay still carries the child.
     /// A file on any ancestor does the same, because a file has nothing
     /// beneath it, whatever directory the underlay has at its path.
+    ///
+    /// The entry shares the staged content and does not copy it.
     pub fn lookup(&self, path: &str) -> OverlayLookup {
         let key = normalize_path(path);
         let map = self.entries.read().expect("overlay lock poisoned");
@@ -191,7 +252,8 @@ impl Overlay {
     /// resolved the new full-file bytes. If the path was previously
     /// marked Created we keep it as Created (a brand-new file's
     /// subsequent writes are still creations from the underlay's POV).
-    pub fn write_file(&self, path: &str, content: Vec<u8>, mode: u16) {
+    pub fn write_file(&self, path: &str, content: impl Into<FileContent>, mode: u16) {
+        let content = content.into();
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
@@ -228,7 +290,8 @@ impl Overlay {
     /// Used by the `create` callback. Replaces any existing overlay
     /// entry — a path that was previously Deleted then created again
     /// becomes Created (the tombstone is lifted).
-    pub fn create_file(&self, path: &str, content: Vec<u8>, mode: u16) {
+    pub fn create_file(&self, path: &str, content: impl Into<FileContent>, mode: u16) {
+        let content = content.into();
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
@@ -795,7 +858,7 @@ mod tests {
     #[test]
     fn overlay_entry_helpers() {
         let c = OverlayEntry::Created {
-            content: vec![1, 2, 3],
+            content: vec![1, 2, 3].into(),
             mode: 0o100644,
             mtime: 42,
         };

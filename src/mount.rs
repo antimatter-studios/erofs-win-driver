@@ -264,7 +264,9 @@ impl Mount {
     pub fn read_path(&self, unix_path: &str) -> std::result::Result<Vec<u8>, &'static str> {
         match self.overlay.lookup(unix_path) {
             OverlayLookup::Hit(OverlayEntry::Created { content, .. })
-            | OverlayLookup::Hit(OverlayEntry::Modified { content, .. }) => Ok(content),
+            | OverlayLookup::Hit(OverlayEntry::Modified { content, .. }) => {
+                content.try_to_vec().map_err(|_| NO_ROOM_FOR_COPY)
+            }
             OverlayLookup::Hit(OverlayEntry::CreatedDir { .. }) => Err("not a regular file"),
             OverlayLookup::Hit(OverlayEntry::Deleted) => Err("not found"),
             OverlayLookup::Deleted => Err("not found"),
@@ -297,7 +299,9 @@ impl Mount {
         // Resolve current content + mode from overlay-or-underlay.
         let (mut content, mode) = match self.overlay.lookup(unix_path) {
             OverlayLookup::Hit(OverlayEntry::Created { content, mode, .. })
-            | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => (content, mode),
+            | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => {
+                (content.try_to_vec().map_err(|_| NO_ROOM_FOR_COPY)?, mode)
+            }
             OverlayLookup::Hit(OverlayEntry::CreatedDir { .. }) => {
                 return Err("write on directory")
             }
@@ -341,7 +345,9 @@ impl Mount {
     ) -> std::result::Result<(), &'static str> {
         let (mut content, mode) = match self.overlay.lookup(unix_path) {
             OverlayLookup::Hit(OverlayEntry::Created { content, mode, .. })
-            | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => (content, mode),
+            | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => {
+                (content.try_to_vec().map_err(|_| NO_ROOM_FOR_COPY)?, mode)
+            }
             OverlayLookup::Hit(OverlayEntry::CreatedDir { .. }) => {
                 return Err("set_size on directory")
             }
@@ -407,13 +413,13 @@ impl Mount {
                 (content, mode, false)
             }
             OverlayLookup::Hit(OverlayEntry::CreatedDir { mode, .. }) => {
-                (Vec::new(), mode, true)
+                (Vec::new().into(), mode, true)
             }
             OverlayLookup::Hit(OverlayEntry::Deleted) | OverlayLookup::Deleted => {
                 return Err("rename: source not found");
             }
             OverlayLookup::Miss => match self.fs.lookup_path(&from_key) {
-                Ok(inode) if inode.is_dir() => (Vec::new(), inode.mode, true),
+                Ok(inode) if inode.is_dir() => (Vec::new().into(), inode.mode, true),
                 Ok(inode) if inode.is_regular_file() => {
                     let mut buf = vec![0u8; inode.size as usize];
                     if !buf.is_empty() {
@@ -421,7 +427,7 @@ impl Mount {
                             .read_file(&inode, 0, &mut buf)
                             .map_err(|_| "rename: underlay read error")?;
                     }
-                    (buf, inode.mode, false)
+                    (buf.into(), inode.mode, false)
                 }
                 Ok(_) => return Err("rename: unsupported source file type"),
                 Err(fs_erofs::Error::NotFound) => return Err("rename: source not found"),
@@ -634,6 +640,10 @@ impl Mount {
         run_impl(self, mount_point)
     }
 }
+
+/// A staged file is copied before it is changed or handed out whole, and the
+/// allocator refused the copy.
+const NO_ROOM_FOR_COPY: &str = "no room in memory for a copy of the file";
 
 /// One node read from the underlay during a directory rename, ready to
 /// be staged in the overlay at the destination.
@@ -893,7 +903,9 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, mtime }) => {
                 return Ok(Some(Node::File {
                     mode,
-                    data: content,
+                    data: content
+                        .try_to_vec()
+                        .map_err(|_| anyhow!("rebuild {path}: {NO_ROOM_FOR_COPY}"))?,
                     meta: overlay_meta(mtime),
                     xattrs: Vec::new(),
                 }));
@@ -1577,7 +1589,12 @@ mod winfsp_adapter {
             match self.mount.overlay.lookup(unix_path) {
                 OverlayLookup::Hit(OverlayEntry::Created { content, mode, .. })
                 | OverlayLookup::Hit(OverlayEntry::Modified { content, mode, .. }) => {
-                    Ok((content, mode))
+                    let copy = content.try_to_vec().map_err(|_| {
+                        winfsp::FspError::from(
+                            windows::Win32::Foundation::STATUS_INSUFFICIENT_RESOURCES,
+                        )
+                    })?;
+                    Ok((copy, mode))
                 }
                 OverlayLookup::Hit(OverlayEntry::CreatedDir { .. }) => {
                     Err(STATUS_INVALID_DEVICE_REQUEST.into())
@@ -1716,7 +1733,7 @@ mod winfsp_adapter {
             // created this file, the underlay is bypassed entirely.
             if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&context.unix_path) {
                 let content = match entry.content() {
-                    Some(c) => c.to_vec(),
+                    Some(c) => c,
                     None => return Err(STATUS_INVALID_DEVICE_REQUEST.into()),
                 };
                 let size = content.len() as u64;
