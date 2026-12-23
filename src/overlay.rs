@@ -389,6 +389,24 @@ impl Overlay {
         map.insert(key, OverlayEntry::Deleted);
     }
 
+    /// Tombstone the underlay's entry at `path`, unless the overlay has an
+    /// entry there or beneath it: [`Overlay::delete`] would drop those. A
+    /// directory kept for what is beneath it still shows its other underlay
+    /// children, so the caller hides each of them too.
+    pub(crate) fn hide_underlay(&self, path: &str) {
+        let key = normalize_path(path);
+        let mut map = self.entries.write().expect("overlay lock poisoned");
+        let prefix = child_prefix(&key);
+        let holds_entries = map.contains_key(&key)
+            || map
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&prefix));
+        if !holds_entries {
+            map.insert(key, OverlayEntry::Deleted);
+        }
+    }
+
     /// Move overlay state from `from` to `to`, including every overlay
     /// entry beneath a directory. The caller is expected to have already
     /// resolved the source content (whether from overlay or underlay)
