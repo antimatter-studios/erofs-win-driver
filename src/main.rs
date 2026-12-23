@@ -11,7 +11,7 @@ use winfsp_fs_skeleton::FsBackend;
 
 // We use the library re-exports so integration tests under `tests/`
 // can reach the same modules without a duplicate `#[path]` shim.
-use erofs_win_driver::{mount, probe};
+use erofs_win_driver::{mount, probe, scratch_output};
 
 struct ErofsBackend;
 
@@ -198,8 +198,10 @@ fn cmd_mount(
 ) -> Result<()> {
     let path = PathBuf::from(disk);
     let policy = if let Some(p) = scratch_sidecar {
+        scratch_output::refuse_the_image(&path, "--scratch-sidecar", &p)?;
         mount::DismountPolicy::Sidecar(p)
     } else if let Some(p) = scratch_rebuild {
+        scratch_output::refuse_the_image(&path, "--scratch-rebuild", &p)?;
         mount::DismountPolicy::Rebuild(p)
     } else {
         // Either `--scratch-discard` was passed explicitly, or no
