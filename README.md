@@ -224,10 +224,10 @@ Tests run cross-platform — the WinFsp adapter is cfg-gated, so the overlay lay
 For end-to-end runtime testing on a Windows host:
 
 ```
-cargo test --features mount -- --ignored full_winfsp_mount_smoke
+cargo test --features mount --lib full_winfsp_mount_smoke
 ```
 
-This requires WinFsp installed and runs only on Windows. (The `--ignored` test count above is currently 1.)
+This requires WinFsp installed and a free `Y:` drive, and is compiled only on Windows. It mounts an image, reads a file through the drive letter and dismounts. CI runs it on every pull request.
 
 ## Known limitations
 
