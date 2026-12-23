@@ -174,6 +174,8 @@ jobs:
       # The run below leaves `overlay-sidecar` off, and so has no sidecar to
       # test. This one covers both dismount outputs (#68).
       - run: cargo test --locked --no-default-features --features overlay-sidecar --test scratch_output_becomes_a_link
+      # The same for a sidecar written with no room for all of it (#115).
+      - run: cargo test --locked --no-default-features --features overlay-sidecar --test staged_content_is_not_copied
       - run: cargo test --locked --no-default-features
 
   # The half that only exists on Windows, and the reason this file is
