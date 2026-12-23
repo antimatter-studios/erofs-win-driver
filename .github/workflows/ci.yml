@@ -335,6 +335,12 @@ jobs:
         shell: pwsh
         run: cargo test --locked --no-default-features --features mount --target x86_64-pc-windows-gnullvm --lib
 
+      # Mounts through the WinFsp installed above, and stops the mount before
+      # its ready line is out. Compiled nowhere else (#100).
+      - name: a stop at the ready line runs the dismount policy
+        shell: pwsh
+        run: cargo test --locked --no-default-features --features mount --target x86_64-pc-windows-gnullvm --test early_stop
+
   # THE MATRIX lives in matrix.yml, so the release can run the same matrix
   # against the driver its installer installs (#6). Here it runs against a
   # development build of this commit.
