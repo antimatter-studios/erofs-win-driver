@@ -464,7 +464,8 @@ impl Mount {
 
     /// Create an empty file, or a directory, at `unix_path` in the overlay.
     /// This is what the WinFsp `create` callback calls. Refused with
-    /// `"already exists"` where the merged view has something there.
+    /// `"already exists"` where the merged view has something there, and
+    /// with `"not a directory"` below anything that is not a directory.
     pub fn create_path(
         &self,
         unix_path: &str,
@@ -478,10 +479,34 @@ impl Mount {
         if exists {
             return Err("create: path already exists");
         }
+        self.check_ancestors_are_dirs(&normalize_path(unix_path))?;
         if is_dir {
             self.overlay.create_dir(unix_path, 0o040755);
         } else {
             self.overlay.create_file(unix_path, Vec::new(), 0o100644);
+        }
+        Ok(())
+    }
+
+    /// Refuse a normalised path with an ancestor that the merged view has as
+    /// anything but a directory. Nothing beneath such an ancestor is
+    /// reachable, and a rebuild drops whatever is staged there. An ancestor
+    /// that does not exist is not refused: the overlay recreates deleted ones.
+    fn check_ancestors_are_dirs(&self, key: &str) -> std::result::Result<(), &'static str> {
+        for (end, _) in key.match_indices('/').skip(1) {
+            let ancestor = &key[..end];
+            let is_dir = match self.overlay.lookup(ancestor) {
+                OverlayLookup::Hit(entry) => entry.is_dir(),
+                OverlayLookup::Deleted => return Ok(()),
+                OverlayLookup::Miss => match self.fs.lookup_path(ancestor) {
+                    Ok(inode) => inode.is_dir(),
+                    Err(fs_erofs::Error::NotFound) => return Ok(()),
+                    Err(_) => return Err("parent: underlay lookup error"),
+                },
+            };
+            if !is_dir {
+                return Err("parent is not a directory");
+            }
         }
         Ok(())
     }
@@ -498,7 +523,8 @@ impl Mount {
     /// source move with their parent, and the old prefix is
     /// tombstoned. When `replace_if_exists` is true an existing
     /// destination subtree is replaced; when false it collides with
-    /// `"already exists"`.
+    /// `"already exists"`. A destination below anything that is not a
+    /// directory is refused before anything is staged.
     pub fn rename_path(
         &self,
         from: &str,
@@ -554,6 +580,8 @@ impl Mount {
                 Err(_) => return Err("rename: underlay lookup error"),
             },
         };
+
+        self.check_ancestors_are_dirs(&to_key)?;
 
         // Existence check at the destination through the merged view.
         let dest_exists = match self.overlay.lookup(&to_key) {
@@ -2158,9 +2186,16 @@ mod winfsp_adapter {
 
             let is_dir = (file_attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
             let read_only = self.is_read_only();
-            self.mount
-                .create_path(&unix_path, is_dir)
-                .map_err(|_| winfsp::FspError::from(STATUS_OBJECT_NAME_COLLISION))?;
+            self.mount.create_path(&unix_path, is_dir).map_err(|err| {
+                let status = if err.contains("already exists") {
+                    STATUS_OBJECT_NAME_COLLISION
+                } else if err.contains("not a directory") {
+                    STATUS_NOT_A_DIRECTORY
+                } else {
+                    STATUS_INVALID_DEVICE_REQUEST
+                };
+                winfsp::FspError::from(status)
+            })?;
             if is_dir {
                 let entry = match self.mount.overlay.lookup(&unix_path) {
                     OverlayLookup::Hit(e) => e,
@@ -2314,6 +2349,8 @@ mod winfsp_adapter {
                         STATUS_OBJECT_NAME_COLLISION
                     } else if err.contains("not found") {
                         STATUS_OBJECT_NAME_NOT_FOUND
+                    } else if err.contains("not a directory") {
+                        STATUS_NOT_A_DIRECTORY
                     } else {
                         STATUS_INVALID_DEVICE_REQUEST
                     };
