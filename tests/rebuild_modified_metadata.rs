@@ -44,7 +44,7 @@ fn owned_xattrs() -> Xattrs {
     ])
 }
 
-fn file(data: &[u8], (uid, gid): (u32, u32)) -> Node {
+fn file(data: &[u8], (uid, gid): (u32, u32)) -> Node<'static> {
     Node::File {
         mode: FILE_MODE,
         data: data.to_vec(),
@@ -66,7 +66,7 @@ fn file(data: &[u8], (uid, gid): (u32, u32)) -> Node {
     }
 }
 
-fn dir(entries: Vec<(&str, Node)>) -> Node {
+fn dir(entries: Vec<(&str, Node<'static>)>) -> Node<'static> {
     Node::Dir {
         mode: DEFAULT_DIR_MODE,
         entries: entries

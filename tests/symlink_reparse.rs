@@ -25,7 +25,7 @@ use fs_erofs::mkfs::{
 const TARGET: &str = "hello from erofs\n";
 const MAXSYMLINKS: usize = 40;
 
-fn file(data: &[u8]) -> Node {
+fn file(data: &[u8]) -> Node<'static> {
     Node::File {
         mode: DEFAULT_FILE_MODE,
         data: data.to_vec(),
@@ -34,7 +34,7 @@ fn file(data: &[u8]) -> Node {
     }
 }
 
-fn symlink(target: &str) -> Node {
+fn symlink(target: &str) -> Node<'static> {
     Node::Symlink {
         mode: DEFAULT_SYMLINK_MODE,
         target: target.to_string(),

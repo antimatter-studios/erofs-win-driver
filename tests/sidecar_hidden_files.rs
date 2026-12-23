@@ -18,7 +18,7 @@ use serde_json::Value;
 /// Every file of the image.
 const IMAGE_FILES: [&str; 4] = ["/dst/only", "/dst/sub/deep", "/keep/k", "/src/f"];
 
-fn file(data: &[u8]) -> Node {
+fn file(data: &[u8]) -> Node<'static> {
     Node::File {
         mode: DEFAULT_FILE_MODE,
         data: data.to_vec(),
@@ -27,7 +27,7 @@ fn file(data: &[u8]) -> Node {
     }
 }
 
-fn dir(entries: Vec<(&str, Node)>) -> Node {
+fn dir(entries: Vec<(&str, Node<'static>)>) -> Node<'static> {
     Node::Dir {
         mode: DEFAULT_DIR_MODE,
         entries: entries

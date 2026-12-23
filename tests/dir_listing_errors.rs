@@ -65,7 +65,7 @@ impl BlockRead for FailingDevice {
     }
 }
 
-fn file(data: &[u8]) -> Node {
+fn file(data: &[u8]) -> Node<'static> {
     Node::File {
         mode: DEFAULT_FILE_MODE,
         data: data.to_vec(),

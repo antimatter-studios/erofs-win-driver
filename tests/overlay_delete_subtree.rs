@@ -14,7 +14,7 @@ use erofs_win_driver::overlay::{Overlay, OverlayEntry, OverlayLookup};
 
 /// `/hello.txt`, `/dir/child`, `/dir/nested/deep`, `/other/child`.
 fn build_delete_image() -> Vec<u8> {
-    fn file(data: &[u8]) -> Node {
+    fn file(data: &[u8]) -> Node<'static> {
         Node::File {
             mode: DEFAULT_FILE_MODE,
             data: data.to_vec(),
