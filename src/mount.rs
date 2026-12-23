@@ -129,6 +129,9 @@ pub struct Mount {
     /// `None` for a direct image. Rebuilding reopens this same slice.
     #[allow(dead_code)]
     partition: Option<usize>,
+    /// Which partition was chosen, for the mount banner, when the caller
+    /// named none and the image is partitioned.
+    selection: Option<String>,
     /// Read-write overlay layered atop the read-only underlay. Cross-
     /// platform field so the overlay's behaviour can be exercised via
     /// the integration tests on macOS without WinFsp linked in.
@@ -147,18 +150,62 @@ pub struct Mount {
 
 impl Mount {
     /// Open an EROFS image. `partition` selects a 1-indexed partition
-    /// in a whole-disk image; `None` or `Some(0)` means "treat `image`
-    /// as the EROFS volume directly."
+    /// in a whole-disk image; `Some(0)` means "treat `image` as the EROFS
+    /// volume directly", which lets the auto-mount watcher pass `--part 0`
+    /// through the fixed WinFsp.Launcher CommandLine template when a disk
+    /// arrives without a partition table.
     ///
-    /// Treating `Some(0)` the same as `None` mirrors ext4-win-driver and
-    /// lets the auto-mount watcher pass `--part 0` unconditionally
-    /// through the fixed WinFsp.Launcher CommandLine template when a
-    /// disk arrives without a partition table.
+    /// `None` opens `image` directly when it is itself an EROFS volume, and
+    /// otherwise the first partition that holds one. This is what the
+    /// Explorer verb gets, since it has no way to ask for a partition.
     pub fn open(image: &Path, partition: Option<usize>) -> Result<Self> {
         match partition {
-            None | Some(0) => Self::open_direct(image),
+            None => Self::open_detected(image),
+            Some(0) => Self::open_direct(image),
             Some(n) => Self::open_partition(image, n),
         }
+    }
+
+    /// Open `image` itself if it is an EROFS volume, else its first EROFS
+    /// partition. The whole image is tried first: EROFS leaves its first
+    /// 1024 bytes free, so a bare volume can carry a boot sector that reads
+    /// as a partition table.
+    fn open_detected(image: &Path) -> Result<Self> {
+        let src = FileSource::open(image)?;
+        if holds_erofs(&src, 0) {
+            return Self::open_direct(image);
+        }
+        let parts = match partition::list_from_source(&src) {
+            Ok(parts) if !parts.is_empty() => parts,
+            // Not partitioned either: report what is wrong with the volume.
+            _ => return Self::open_direct(image),
+        };
+        let found: Vec<usize> = (1..=parts.len())
+            .filter(|n| {
+                parts[n - 1]
+                    .start_lba
+                    .checked_mul(512)
+                    .is_some_and(|base| holds_erofs(&src, base))
+            })
+            .collect();
+        let Some(&first) = found.first() else {
+            bail!(
+                "no EROFS partition in {}; partitions found:\n{}",
+                image.display(),
+                partition_lines(&parts)
+            );
+        };
+        let mut mount = Self::open_partition(image, first)?;
+        let mut selection = format!("partition {first} of {}", image.display());
+        if found.len() > 1 {
+            let all: Vec<String> = found.iter().map(usize::to_string).collect();
+            selection.push_str(&format!(
+                " (EROFS partitions: {}; choose one with --part N)",
+                all.join(", ")
+            ));
+        }
+        mount.selection = Some(selection);
+        Ok(mount)
     }
 
     /// Open the image as a single, unsliced EROFS volume.
@@ -180,6 +227,7 @@ impl Mount {
             fs,
             image: image.to_path_buf(),
             partition: None,
+            selection: None,
             overlay: Arc::new(Overlay::new()),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
@@ -235,6 +283,7 @@ impl Mount {
             fs,
             image: image.to_path_buf(),
             partition: Some(n),
+            selection: None,
             overlay: Arc::new(Overlay::new()),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
@@ -631,6 +680,9 @@ impl Mount {
     /// Cross-compile / cargo-check on macOS / Linux still succeed so
     /// the rest of the CLI stays usable as a development tool.
     pub fn run(self, mount_point: &str) -> Result<()> {
+        if let Some(selection) = &self.selection {
+            println!("erofs: mounting {selection}");
+        }
         run_impl(self, mount_point)
     }
 }
@@ -1261,24 +1313,41 @@ pub fn underlay_children(
     Ok(pairs)
 }
 
+/// Whether an EROFS superblock starts at byte `base` of `src`. An extent that
+/// cannot be read holds none that could be mounted.
+fn holds_erofs(src: &dyn BlockSource, base: u64) -> bool {
+    let mut head = [0u8; 1028];
+    base.checked_add(head.len() as u64)
+        .is_some_and(|end| end <= src.size())
+        && src.read_at(base, &mut head).is_ok()
+        && crate::probe::is_erofs(&head)
+}
+
+/// One line per partition, numbered the way `--part N` counts them.
+fn partition_lines(parts: &[partition::Partition]) -> String {
+    let mut s = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        s.push_str(&format!(
+            "  {}: {} sectors @ LBA {} ({})\n",
+            i + 1,
+            p.num_sectors,
+            p.start_lba,
+            p.kind,
+        ));
+    }
+    s
+}
+
 /// Best-effort hint shown when a direct mount fails on what looks like
 /// a partitioned device. Mirrors the ext4-win-driver hint structure but
 /// keeps the listing format short — suggest `--part N` with the kind.
 fn partition_hint(image: &Path) -> String {
     match partition::list(image) {
         Ok(parts) if !parts.is_empty() => {
-            let mut s =
-                String::from("\nhint: this looks like a partitioned device. Try --part N:\n");
-            for (i, p) in parts.iter().enumerate() {
-                s.push_str(&format!(
-                    "  {}: {} sectors @ LBA {} ({})\n",
-                    i + 1,
-                    p.num_sectors,
-                    p.start_lba,
-                    p.kind,
-                ));
-            }
-            s
+            format!(
+                "\nhint: this looks like a partitioned device. Try --part N:\n{}",
+                partition_lines(&parts)
+            )
         }
         _ => String::new(),
     }
