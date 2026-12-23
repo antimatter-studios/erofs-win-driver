@@ -462,6 +462,30 @@ impl Mount {
             .unwrap_or(u64::MAX - (ALLOCATION_UNIT - 1)))
     }
 
+    /// Create an empty file, or a directory, at `unix_path` in the overlay.
+    /// This is what the WinFsp `create` callback calls. Refused with
+    /// `"already exists"` where the merged view has something there.
+    pub fn create_path(
+        &self,
+        unix_path: &str,
+        is_dir: bool,
+    ) -> std::result::Result<(), &'static str> {
+        let exists = match self.overlay.lookup(unix_path) {
+            OverlayLookup::Hit(_) => true,
+            OverlayLookup::Deleted => false,
+            OverlayLookup::Miss => self.fs.lookup_path(unix_path).is_ok(),
+        };
+        if exists {
+            return Err("create: path already exists");
+        }
+        if is_dir {
+            self.overlay.create_dir(unix_path, 0o040755);
+        } else {
+            self.overlay.create_file(unix_path, Vec::new(), 0o100644);
+        }
+        Ok(())
+    }
+
     /// Rename `from` to `to` through the overlay and underlay, moving
     /// a directory's whole subtree. Mirrors the WinFsp `rename`
     /// callback's precedence rules for tests and other cross-platform
@@ -2132,21 +2156,12 @@ mod winfsp_adapter {
             self.ensure_writable()?;
             let unix_path = winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
 
-            // Reject if the path already exists (overlay or underlay).
-            match self.mount.overlay.lookup(&unix_path) {
-                OverlayLookup::Hit(_) => return Err(STATUS_OBJECT_NAME_COLLISION.into()),
-                OverlayLookup::Deleted | OverlayLookup::Miss => {}
-            }
-            if matches!(self.mount.overlay.lookup(&unix_path), OverlayLookup::Miss)
-                && self.fs().lookup_path(&unix_path).is_ok()
-            {
-                return Err(STATUS_OBJECT_NAME_COLLISION.into());
-            }
-
             let is_dir = (file_attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
             let read_only = self.is_read_only();
+            self.mount
+                .create_path(&unix_path, is_dir)
+                .map_err(|_| winfsp::FspError::from(STATUS_OBJECT_NAME_COLLISION))?;
             if is_dir {
-                self.mount.overlay.create_dir(&unix_path, 0o040755);
                 let entry = match self.mount.overlay.lookup(&unix_path) {
                     OverlayLookup::Hit(e) => e,
                     _ => return Err(STATUS_INVALID_DEVICE_REQUEST.into()),
@@ -2159,9 +2174,6 @@ mod winfsp_adapter {
                     pending_delete: Mutex::new(false),
                 })
             } else {
-                self.mount
-                    .overlay
-                    .create_file(&unix_path, Vec::new(), 0o100644);
                 let entry = match self.mount.overlay.lookup(&unix_path) {
                     OverlayLookup::Hit(e) => e,
                     _ => return Err(STATUS_INVALID_DEVICE_REQUEST.into()),
