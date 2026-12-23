@@ -29,6 +29,7 @@ use winfsp_fs_skeleton::device::{BlockSource, FileSource};
 use winfsp_fs_skeleton::partition;
 
 use crate::overlay::{normalize_path, Overlay, OverlayEntry, OverlayLookup};
+use crate::replace_file::replace_file;
 
 /// A `BlockRead` shim that:
 ///   - Forwards every read into a `FileSource` (sector-aligned raw-disk
@@ -755,7 +756,7 @@ fn write_sidecar(overlay: &Overlay, path: &Path) -> Result<()> {
     let snap = overlay.snapshot();
     let json =
         serde_json::to_vec_pretty(&snap).map_err(|e| anyhow!("serialise overlay snapshot: {e}"))?;
-    std::fs::write(path, json)
+    replace_file(path, &json)
         .with_context(|| format!("write overlay sidecar to {}", path.display()))?;
     Ok(())
 }
@@ -1063,7 +1064,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
     };
     let bytes = build_image_with(root, blkszbits, options)
         .map_err(|e| anyhow!("rebuild EROFS image: {e}"))?;
-    std::fs::write(out_path, bytes)
+    replace_file(out_path, &bytes)
         .with_context(|| format!("write rebuilt image to {}", out_path.display()))?;
     Ok(())
 }
