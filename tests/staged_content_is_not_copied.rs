@@ -16,7 +16,7 @@ use std::io::Write;
 use std::process::Command;
 
 use erofs_win_driver::mount::{rebuild_image, Mount};
-use erofs_win_driver::overlay::{Overlay, OverlayLookup};
+use erofs_win_driver::overlay::{Overlay, OverlayEntry, OverlayLookup};
 use fs_erofs::mkfs::{build_image, Node, NodeMeta, DEFAULT_DIR_MODE};
 use tempfile::NamedTempFile;
 
@@ -206,6 +206,25 @@ fn a_resize_with_no_room_for_its_copy_is_an_error() {
         let (mount, _image) = mount_with_staged_file();
         let resized = without_room_for_a_copy(|| mount.set_size_path(PATH, 1));
         assert!(resized.is_err());
+        assert_still_staged(&mount.overlay);
+    });
+}
+
+/// A modified file has a rebuild path of its own: its owner and xattrs come
+/// from the image.
+#[test]
+fn a_rebuild_with_no_room_for_a_modified_file_is_an_error() {
+    in_a_child("a_rebuild_with_no_room_for_a_modified_file_is_an_error", || {
+        let (mount, image) = mount_with_staged_file();
+        mount.overlay.clear();
+        mount.overlay.write_file(PATH, vec![7; STAGED], MODE);
+        let OverlayLookup::Hit(OverlayEntry::Modified { .. }) = mount.overlay.lookup(PATH) else {
+            panic!("the staged file is not a modified one");
+        };
+        let out = image.path().with_extension("rebuilt");
+        let rebuilt = without_room_for_a_copy(|| rebuild_image(&mount.fs, &mount.overlay, &out));
+        assert!(rebuilt.is_err());
+        assert!(!out.exists(), "a failed rebuild left an image");
         assert_still_staged(&mount.overlay);
     });
 }
