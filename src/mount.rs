@@ -2416,6 +2416,15 @@ mod winfsp_adapter {
         let mut host = FileSystemHost::<_, FineGuard>::new(params, ctx)
             .map_err(|e| anyhow!("FileSystemHost::new failed: {e}"))?;
 
+        // Before the volume exists: a stop that arrives with no handler ends
+        // the process, and the dismount policy never runs. One that arrives
+        // early waits in the channel until the host has started.
+        let (tx, rx) = std::sync::mpsc::channel();
+        ctrlc::set_handler(move || {
+            let _ = tx.send(());
+        })
+        .context("cannot listen for Ctrl-C; nothing was mounted")?;
+
         host.mount(mount_point)
             .map_err(|e| anyhow!("mount({mount_point}) failed: {e}"))?;
         host.start()
@@ -2424,11 +2433,6 @@ mod winfsp_adapter {
         let banner = if read_only { "RO" } else { "RW (overlay)" };
         println!("erofs mounted at {mount_point} ({banner}). Ctrl-C to unmount.");
         // Block until Ctrl-C; WinFsp's host runs on its own threads.
-        let (tx, rx) = std::sync::mpsc::channel();
-        ctrlc::set_handler(move || {
-            let _ = tx.send(());
-        })
-        .ok();
         let _ = rx.recv();
 
         host.stop();
@@ -2772,9 +2776,6 @@ mod tests {
         let content = std::fs::read(format!("{ROOT}hello.txt")).expect("read through the mount");
         assert_eq!(content, b"hi from erofs\n");
 
-        // `run` installs its handler just after the volume appears; a
-        // Ctrl-Break before that would end the child without a dismount.
-        std::thread::sleep(Duration::from_secs(1));
         // SAFETY: takes two integers; the group is the child started above.
         let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.0.id()) };
         assert_ne!(sent, 0, "Ctrl-Break: {}", std::io::Error::last_os_error());
