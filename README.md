@@ -195,7 +195,7 @@ The release profile statically links the C runtime via [`.cargo/config.toml`](./
 cargo build --release --features mount,service,overlay-sidecar
 ```
 
-The `overlay-sidecar` feature pulls `serde` + `serde_json` and enables `--scratch-sidecar PATH` to serialize the overlay state on dismount. An entry for a file or directory that was renamed has an `origin`: its path in the image, where its ownership and xattrs are. Without the feature, `--scratch-sidecar` errors clearly. A release is built with this feature.
+The `overlay-sidecar` feature pulls `serde` + `serde_json` and enables `--scratch-sidecar PATH` to serialize the overlay state on dismount. An entry for a file or directory that was renamed has an `origin`: its path in the image, where its ownership and xattrs are. A directory that took the place of a deleted one has `"opaque": true` in its `CreatedDir` entry: every file the image has below that path is gone, and only the entries below it in the sidecar are there. A sidecar from a driver that did not write the field never has it, so there its absence does not show that nothing was hidden. Without the feature, `--scratch-sidecar` errors clearly. A release is built with this feature.
 
 ### WinFsp build prerequisites
 

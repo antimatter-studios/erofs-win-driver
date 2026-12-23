@@ -142,6 +142,15 @@ pub enum OverlayEntry {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         origin: Option<String>,
+        /// Whatever the underlay has beneath this path is gone: the
+        /// directory took a deleted one's place. [`Overlay::snapshot`] sets
+        /// it, for a reader that has only the entries; the overlay's own
+        /// record is `opaque_dirs`, and a lookup leaves this false.
+        #[cfg_attr(
+            feature = "overlay-sidecar",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        opaque: bool,
     },
 }
 
@@ -399,6 +408,7 @@ impl Overlay {
                 mode,
                 mtime: now_seconds(),
                 origin,
+                opaque: false,
             },
         );
         if was_deleted || under_opaque || was_opaque {
@@ -542,9 +552,19 @@ impl Overlay {
     /// Take a snapshot of every overlay entry as `(path, entry)` pairs,
     /// sorted by path. Used by the dismount-sidecar policy to serialise
     /// overlay state and by the rebuild path to walk the merged tree.
+    /// A directory that hides the underlay's files is marked `opaque`.
     pub fn snapshot(&self) -> Vec<(String, OverlayEntry)> {
         let map = self.entries.read().expect("overlay lock poisoned");
-        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        let hidden = self.opaque_dirs.read().expect("overlay lock poisoned");
+        map.iter()
+            .map(|(path, entry)| {
+                let mut entry = entry.clone();
+                if let OverlayEntry::CreatedDir { opaque, .. } = &mut entry {
+                    *opaque = hidden.contains(path);
+                }
+                (path.clone(), entry)
+            })
+            .collect()
     }
 }
 
@@ -622,6 +642,7 @@ fn lift_recreated_ancestors(
                     mode: 0o040755,
                     mtime: now_seconds(),
                     origin: None,
+                    opaque: false,
                 },
             );
         } else if map.get(ancestor).is_none() {
@@ -631,6 +652,7 @@ fn lift_recreated_ancestors(
                     mode: 0o040755,
                     mtime: now_seconds(),
                     origin: None,
+                    opaque: false,
                 },
             );
         }
@@ -988,6 +1010,7 @@ mod tests {
             mode: 0o040755,
             mtime: 7,
             origin: None,
+            opaque: false,
         };
         assert!(d.is_dir());
         assert_eq!(d.content(), None);

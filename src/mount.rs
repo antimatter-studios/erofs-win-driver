@@ -1208,6 +1208,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 mode,
                 mtime,
                 origin,
+                ..
             }) => {
                 let (meta, xattrs) = staged_meta(fs, origin.as_deref(), true, mtime, dict)?;
                 let mut entries: BTreeMap<String, Node> = BTreeMap::new();
