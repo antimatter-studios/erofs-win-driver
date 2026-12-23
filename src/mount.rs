@@ -1369,6 +1369,13 @@ pub fn ntstatus_for(err: &fs_erofs::Error) -> i32 {
     }
 }
 
+/// The allocation size reported to WinFsp for a file of `size` bytes:
+/// `size` rounded up to 4 KiB. EROFS doesn't track on-disk allocation
+/// distinct from logical size for our purposes.
+pub fn allocation_size_for(size: u64) -> u64 {
+    (size + 4095) & !4095
+}
+
 /// The underlay's children of the directory `dir`, at `dir_path`, as
 /// the WinFsp `read_directory` callback lists them: `.` and `..` left
 /// out, and any name the overlay has tombstoned left out.
@@ -1526,7 +1533,7 @@ mod winfsp_adapter {
 
     use fs_erofs::{FileType, Filesystem, Inode};
 
-    use super::{Mount, OverlayEntry, OverlayLookup, WriteMode};
+    use super::{allocation_size_for, Mount, OverlayEntry, OverlayLookup, WriteMode};
 
     /// IO_REPARSE_TAG_SYMLINK — Microsoft public symlink tag. We surface
     /// EROFS symlinks as Windows reparse points so Explorer can render
@@ -1593,7 +1600,7 @@ mod winfsp_adapter {
         info.file_size = inode.size;
         // Round allocation up to 4 KiB. EROFS doesn't track on-disk
         // allocation distinct from logical size for our purposes.
-        info.allocation_size = (inode.size + 4095) & !4095;
+        info.allocation_size = allocation_size_for(inode.size);
         let ft = unix_to_filetime(erofs_seconds(inode.mtime), inode.mtime_nsec);
         info.creation_time = ft;
         info.last_access_time = ft;
@@ -1622,7 +1629,7 @@ mod winfsp_adapter {
         info.file_attributes = a;
         info.reparse_tag = 0;
         info.file_size = entry.content().map(|c| c.len() as u64).unwrap_or(0);
-        info.allocation_size = (info.file_size + 4095) & !4095;
+        info.allocation_size = allocation_size_for(info.file_size);
         let ft = unix_to_filetime(erofs_seconds(entry.mtime()), 0);
         info.creation_time = ft;
         info.last_access_time = ft;
@@ -2180,7 +2187,7 @@ mod winfsp_adapter {
                 let cur_size = content.len() as u64;
                 if effective_offset >= cur_size {
                     file_info.file_size = cur_size;
-                    file_info.allocation_size = (cur_size + 4095) & !4095;
+                    file_info.allocation_size = allocation_size_for(cur_size);
                     return Ok(0);
                 }
                 let take = ((cur_size - effective_offset) as usize).min(buffer.len());
