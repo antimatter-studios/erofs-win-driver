@@ -2478,8 +2478,9 @@ pub use winfsp_adapter::run as run_winfsp;
 mod tests {
     //! Smoke tests for the `Mount` open path. The full WinFsp
     //! callback flow is `#[cfg(all(windows, feature = "mount"))]` and
-    //! requires the WinFsp DLL to be installed on the host, so it's
-    //! ignored on every target except Windows-with-WinFsp.
+    //! requires the WinFsp DLL to be installed on the host, so
+    //! `full_winfsp_mount_smoke` is compiled only there; CI's Windows job
+    //! runs it.
     //!
     //! What we *can* test cross-platform: that `Mount::open` works on
     //! an EROFS image (built inline byte-for-byte from the spec, so
@@ -2696,19 +2697,97 @@ mod tests {
         );
     }
 
-    /// Full live-mount smoke test. Skipped everywhere except a Windows
-    /// host with WinFsp installed; even then only run with
-    /// `cargo test -- --ignored`. Kept here to document the intended
-    /// runtime invocation; CI gating happens in the harness.
+    /// Mount through WinFsp, read through the drive letter, and dismount.
+    ///
+    /// `Mount::run` returns only once its process is told to stop, so this
+    /// test starts itself again as a child that calls it, and stops the child
+    /// with Ctrl-Break. A mount that never appears or never stops is killed
+    /// at a deadline and fails.
     #[cfg(all(windows, feature = "mount"))]
     #[test]
-    #[ignore = "needs WinFsp installed; live drive-letter mount"]
     fn full_winfsp_mount_smoke() {
-        let img = build_simple_image();
-        let tf = write_tempimg(&img);
-        let m = Mount::open(tf.path(), None).expect("open");
-        // Picks `Y:` arbitrarily for the test; the harness should
-        // ensure it's free before running.
-        let _ = m.run("Y:");
+        use std::os::windows::process::CommandExt;
+        use std::process::{Child, Command, ExitStatus};
+        use std::time::{Duration, Instant};
+
+        const IMAGE: &str = "EROFS_MOUNT_SMOKE_IMAGE";
+        const DRIVE: &str = "Y:";
+        const ROOT: &str = "Y:\\";
+        const LIMIT: Duration = Duration::from_secs(30);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+        const CTRL_BREAK_EVENT: u32 = 1;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GenerateConsoleCtrlEvent(event: u32, process_group: u32) -> i32;
+        }
+
+        /// Kills the child when an assertion fails before it has stopped.
+        struct Mounted(Child);
+        impl Mounted {
+            fn exited(&mut self) -> Option<ExitStatus> {
+                self.0.try_wait().expect("state of the mount process")
+            }
+        }
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        if let Some(image) = std::env::var_os(IMAGE) {
+            let m = Mount::open(Path::new(&image), None).expect("open");
+            m.run(DRIVE).expect("mount, serve and dismount");
+            return;
+        }
+
+        assert!(!Path::new(ROOT).exists(), "{ROOT} is already in use");
+        let tf = write_tempimg(&build_simple_image());
+        // A process group of its own: the Ctrl-Break must not reach cargo.
+        let mut child = Mounted(
+            Command::new(std::env::current_exe().expect("this test's path"))
+                .args(["--exact", "mount::tests::full_winfsp_mount_smoke"])
+                .arg("--nocapture")
+                .env(IMAGE, tf.path())
+                .creation_flags(CREATE_NEW_PROCESS_GROUP)
+                .spawn()
+                .expect("start the mount process"),
+        );
+
+        let start = Instant::now();
+        while !Path::new(ROOT).exists() {
+            if let Some(status) = child.exited() {
+                panic!("the mount ended before {ROOT} appeared: {status}");
+            }
+            assert!(start.elapsed() < LIMIT, "{ROOT} did not appear");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let names: Vec<_> = std::fs::read_dir(ROOT)
+            .expect("list the mounted root")
+            .map(|entry| entry.expect("directory entry").file_name())
+            .collect();
+        assert_eq!(names, ["hello.txt"]);
+        let content = std::fs::read(format!("{ROOT}hello.txt")).expect("read through the mount");
+        assert_eq!(content, b"hi from erofs\n");
+
+        // `run` installs its handler just after the volume appears; a
+        // Ctrl-Break before that would end the child without a dismount.
+        std::thread::sleep(Duration::from_secs(1));
+        // SAFETY: takes two integers; the group is the child started above.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.0.id()) };
+        assert_ne!(sent, 0, "Ctrl-Break: {}", std::io::Error::last_os_error());
+
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.exited() {
+                break status;
+            }
+            assert!(start.elapsed() < LIMIT, "the mount did not stop");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(status.success(), "Mount::run failed: {status}");
+        assert!(!Path::new(ROOT).exists(), "{ROOT} outlived the dismount");
     }
 }

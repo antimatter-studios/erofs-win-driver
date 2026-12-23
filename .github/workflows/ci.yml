@@ -329,6 +329,12 @@ jobs:
         shell: pwsh
         run: cargo test --locked --no-default-features --target x86_64-pc-windows-gnullvm --test scratch_output_is_the_image
 
+      # `full_winfsp_mount_smoke` mounts, reads and dismounts through the
+      # WinFsp installed above, and is compiled nowhere else (#98).
+      - name: the library's unit tests, the live WinFsp mount included
+        shell: pwsh
+        run: cargo test --locked --no-default-features --features mount --target x86_64-pc-windows-gnullvm --lib
+
   # THE MATRIX lives in matrix.yml, so the release can run the same matrix
   # against the driver its installer installs (#6). Here it runs against a
   # development build of this commit.
