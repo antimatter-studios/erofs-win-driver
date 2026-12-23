@@ -267,8 +267,8 @@ impl Mount {
                 p.start_lba
             )
         };
-        let base = p.start_lba.checked_mul(512).ok_or_else(overflows)?;
-        let len = p.num_sectors.checked_mul(512).ok_or_else(overflows)?;
+        let base = p.start_lba.checked_mul(p.sector_size).ok_or_else(overflows)?;
+        let len = p.num_sectors.checked_mul(p.sector_size).ok_or_else(overflows)?;
         let end = base.checked_add(len).ok_or_else(overflows)?;
         if end > src.size() {
             bail!(
