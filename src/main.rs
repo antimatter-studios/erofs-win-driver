@@ -11,6 +11,7 @@ use winfsp_fs_skeleton::FsBackend;
 
 // We use the library re-exports so integration tests under `tests/`
 // can reach the same modules without a duplicate `#[path]` shim.
+use erofs_win_driver::read_whole::read_whole;
 use erofs_win_driver::{mount, probe, scratch_output};
 
 struct ErofsBackend;
@@ -148,9 +149,7 @@ fn cmd_cat(img: &PathBuf, path: &str) -> Result<()> {
     if !inode.is_regular_file() {
         return Err(anyhow!("{path} is not a regular file"));
     }
-    let mut buf = vec![0u8; inode.size as usize];
-    fs.read_file(&inode, 0, &mut buf)
-        .map_err(|e| anyhow!("read {path}: {e}"))?;
+    let buf = read_whole(&fs, &inode).map_err(|e| anyhow!("read {path}: {e}"))?;
     std::io::stdout().write_all(&buf)?;
     Ok(())
 }

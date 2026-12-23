@@ -11,5 +11,6 @@ mod image_file;
 pub mod mount;
 pub mod overlay;
 pub mod probe;
+pub mod read_whole;
 mod replace_file;
 pub mod scratch_output;

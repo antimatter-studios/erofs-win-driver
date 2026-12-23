@@ -31,6 +31,7 @@ use winfsp_fs_skeleton::device::{BlockSource, FileSource};
 use winfsp_fs_skeleton::partition;
 
 use crate::overlay::{normalize_path, Overlay, OverlayEntry, OverlayLookup};
+use crate::read_whole::read_whole;
 use crate::replace_file::{check_replaceable, replace_file_with};
 
 /// A `BlockRead` shim that:
@@ -358,13 +359,7 @@ impl Mount {
                 if !inode.is_regular_file() {
                     return Err("not a regular file");
                 }
-                let mut buf = vec![0u8; inode.size as usize];
-                if !buf.is_empty() {
-                    self.fs
-                        .read_file(&inode, 0, &mut buf)
-                        .map_err(|_| "underlay read error")?;
-                }
-                Ok(buf)
+                read_whole(&self.fs, &inode).map_err(|_| "underlay read error")
             }
         }
     }
@@ -393,12 +388,8 @@ impl Mount {
             }
             OverlayLookup::Miss => match self.fs.lookup_path(unix_path) {
                 Ok(inode) if inode.is_regular_file() => {
-                    let mut existing = vec![0u8; inode.size as usize];
-                    if !existing.is_empty() {
-                        self.fs
-                            .read_file(&inode, 0, &mut existing)
-                            .map_err(|_| "underlay read error")?;
-                    }
+                    let existing = read_whole(&self.fs, &inode)
+                        .map_err(|_| "underlay read error")?;
                     (existing, inode.mode)
                 }
                 Ok(_) => return Err("write on non-regular underlay entry"),
@@ -439,12 +430,8 @@ impl Mount {
             }
             OverlayLookup::Miss => match self.fs.lookup_path(unix_path) {
                 Ok(inode) if inode.is_regular_file() => {
-                    let mut existing = vec![0u8; inode.size as usize];
-                    if !existing.is_empty() {
-                        self.fs
-                            .read_file(&inode, 0, &mut existing)
-                            .map_err(|_| "underlay read error")?;
-                    }
+                    let existing = read_whole(&self.fs, &inode)
+                        .map_err(|_| "underlay read error")?;
                     (existing, inode.mode)
                 }
                 Ok(_) => return Err("set_size on non-regular underlay entry"),
@@ -620,12 +607,8 @@ impl Mount {
                     (Vec::new().into(), inode.mode, inode_mtime(&inode), true, None)
                 }
                 Ok(inode) if inode.is_regular_file() => {
-                    let mut buf = vec![0u8; inode.size as usize];
-                    if !buf.is_empty() {
-                        self.fs
-                            .read_file(&inode, 0, &mut buf)
-                            .map_err(|_| "rename: underlay read error")?;
-                    }
+                    let buf = read_whole(&self.fs, &inode)
+                        .map_err(|_| "rename: underlay read error")?;
                     (
                         buf.into(),
                         inode.mode,
@@ -936,11 +919,7 @@ fn collect_underlay_subtree(
         return Ok(());
     }
     if inode.is_regular_file() {
-        let mut content = vec![0u8; inode.size as usize];
-        if !content.is_empty() {
-            fs.read_file(&inode, 0, &mut content)
-                .map_err(|_| "rename: underlay read error")?;
-        }
+        let content = read_whole(fs, &inode).map_err(|_| "rename: underlay read error")?;
         out.push((
             rel.to_string(),
             StagedNode::File {
@@ -1790,6 +1769,7 @@ mod winfsp_adapter {
     // is in scope on x64 / arm64 builds).
     use winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
 
+    use crate::read_whole::read_whole;
     use fs_erofs::{FileType, Filesystem, Inode};
 
     use super::{allocation_size_for, Mount, OverlayEntry, OverlayLookup, WriteMode};
@@ -2044,12 +2024,7 @@ mod winfsp_adapter {
                     if !inode.is_regular_file() {
                         return Err(STATUS_INVALID_DEVICE_REQUEST.into());
                     }
-                    let mut buf = vec![0u8; inode.size as usize];
-                    if !buf.is_empty() {
-                        self.fs()
-                            .read_file(&inode, 0, &mut buf)
-                            .map_err(|e| err_to_status(e))?;
-                    }
+                    let buf = read_whole(self.fs(), &inode).map_err(|e| err_to_status(e))?;
                     Ok((buf, inode.mode))
                 }
             }
