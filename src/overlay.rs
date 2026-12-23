@@ -653,6 +653,26 @@ pub fn normalize_path(input: &str) -> String {
     out
 }
 
+/// Truncate or zero-extend a file's `content` to `size`, which the caller
+/// of the volume chose.
+///
+/// `Vec::resize` panics or aborts on a size it cannot provide, and the
+/// staged changes go with the process (#111). Here that is an error, and
+/// `content` is as it was.
+///
+/// # Errors
+///
+/// When no buffer can be `size` bytes, or the allocator refuses one.
+pub fn resize_content(content: &mut Vec<u8>, size: u64) -> Result<(), &'static str> {
+    const NO_ROOM: &str = "no room in memory for a file of this size";
+    let size = usize::try_from(size).map_err(|_| NO_ROOM)?;
+    content
+        .try_reserve_exact(size.saturating_sub(content.len()))
+        .map_err(|_| NO_ROOM)?;
+    content.resize(size, 0);
+    Ok(())
+}
+
 /// Current wall-clock time as unix-epoch seconds. Falls back to 0 if
 /// the system clock is set before 1970 — exotic but possible on a
 /// freshly-flashed embedded device.
