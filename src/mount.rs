@@ -1372,8 +1372,12 @@ pub fn ntstatus_for(err: &fs_erofs::Error) -> i32 {
 /// The allocation size reported to WinFsp for a file of `size` bytes:
 /// `size` rounded up to 4 KiB. EROFS doesn't track on-disk allocation
 /// distinct from logical size for our purposes.
+///
+/// `size` can be whatever the image says, and above `u64::MAX - 4095` no
+/// multiple of 4 KiB is large enough. Such a size reports `u64::MAX`, which
+/// is never less than the file holds.
 pub fn allocation_size_for(size: u64) -> u64 {
-    (size + 4095) & !4095
+    size.checked_next_multiple_of(4096).unwrap_or(u64::MAX)
 }
 
 /// The underlay's children of the directory `dir`, at `dir_path`, as
