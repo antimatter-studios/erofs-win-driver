@@ -5,6 +5,9 @@
 //! process ended, with every staged change, when memory had no room for
 //! that (#113).
 //!
+//! Nor does a dismount need room for its whole output, or for a whole file of
+//! the image, to save the staged changes (#115).
+//!
 //! The allocator here records the largest request a thread makes, and can
 //! refuse large ones on that thread alone, so nothing needs a large file or a
 //! machine short of memory.
@@ -13,9 +16,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use erofs_win_driver::mount::{rebuild_image, Mount};
+use erofs_win_driver::mount::{rebuild_image, DismountPolicy, Mount};
 use erofs_win_driver::overlay::{Overlay, OverlayEntry, OverlayLookup};
 use fs_erofs::mkfs::{build_image, Node, NodeMeta, DEFAULT_DIR_MODE};
 use tempfile::NamedTempFile;
@@ -80,7 +84,12 @@ fn largest_request<T>(body: impl FnOnce() -> T) -> (T, usize) {
 
 /// Run `body` with every request of the staged file's size or more refused.
 fn without_room_for_a_copy<T>(body: impl FnOnce() -> T) -> T {
-    REFUSE_FROM.with(|from| from.set(STAGED));
+    refusing_from(STAGED, body)
+}
+
+/// Run `body` with every request of `size` bytes or more refused.
+fn refusing_from<T>(size: usize, body: impl FnOnce() -> T) -> T {
+    REFUSE_FROM.with(|from| from.set(size));
     let result = body();
     REFUSE_FROM.with(|from| from.set(usize::MAX));
     result
@@ -238,5 +247,96 @@ fn a_rebuild_with_no_room_for_its_copy_is_an_error() {
         assert!(rebuilt.is_err());
         assert!(!out.exists(), "a failed rebuild left an image");
         assert_still_staged(&mount.overlay);
+    });
+}
+
+const OLD_OUTPUT: &[u8] = b"an earlier output";
+
+/// Dismount `mount` over an earlier output with every request of `size` bytes
+/// or more refused. The output is written, as `is_output` tells, or the
+/// dismount is an error and the earlier output is whole.
+fn dismount_refusing_from(
+    size: usize,
+    mount: Mount,
+    policy: fn(PathBuf) -> DismountPolicy,
+    is_output: fn(&Path) -> bool,
+) -> Mount {
+    let dir = tempfile::tempdir().expect("a directory for the output");
+    let output = dir.path().join("output");
+    std::fs::write(&output, OLD_OUTPUT).expect("write the earlier output");
+    let mount = mount.with_dismount_policy(policy(output.clone()));
+    match refusing_from(size, || mount.apply_dismount_policy()) {
+        Ok(()) => assert!(is_output(&output), "success, and the output is wrong"),
+        Err(error) => assert!(
+            std::fs::read(&output).expect("read the earlier output") == OLD_OUTPUT,
+            "a failed dismount damaged the earlier output: {error:#}"
+        ),
+    }
+    let left = std::fs::read_dir(dir.path()).expect("list the directory");
+    assert_eq!(left.count(), 1, "the dismount left another file");
+    mount
+}
+
+/// Whether the image at `path` has the staged file, whole.
+fn image_has_the_staged_file(path: &Path) -> bool {
+    Mount::open(path, None)
+        .is_ok_and(|mount| mount.read_path(PATH).is_ok_and(|read| read == [7; STAGED]))
+}
+
+#[cfg(feature = "overlay-sidecar")]
+#[test]
+fn a_sidecar_needs_no_room_for_its_whole_output() {
+    use erofs_win_driver::overlay::OverlayEntry;
+
+    fn is_output(path: &Path) -> bool {
+        let json = std::fs::read(path).expect("read the sidecar");
+        let entries: Vec<(String, OverlayEntry)> =
+            serde_json::from_slice(&json).expect("parse the sidecar");
+        matches!(&entries[..], [(path, entry)]
+            if path == PATH && entry.content().is_some_and(|content| content == [7; STAGED]))
+    }
+
+    in_a_child("a_sidecar_needs_no_room_for_its_whole_output", || {
+        let (mount, _image) = mount_with_staged_file();
+        let mount = dismount_refusing_from(STAGED, mount, DismountPolicy::Sidecar, is_output);
+        assert_still_staged(&mount.overlay);
+    });
+}
+
+/// There is room for a copy of the staged file, and not for an image with it.
+#[test]
+fn a_rebuild_needs_no_room_for_its_whole_output() {
+    in_a_child("a_rebuild_needs_no_room_for_its_whole_output", || {
+        let (mount, _image) = mount_with_staged_file();
+        let mount = dismount_refusing_from(
+            STAGED + 1,
+            mount,
+            DismountPolicy::Rebuild,
+            image_has_the_staged_file,
+        );
+        assert_still_staged(&mount.overlay);
+    });
+}
+
+/// The large file is on the image, and the staged one is small.
+#[test]
+fn a_rebuild_needs_no_room_for_a_file_of_the_image() {
+    fn is_output(path: &Path) -> bool {
+        image_has_the_staged_file(path)
+            && Mount::open(path, None)
+                .is_ok_and(|mount| mount.read_path("/small").as_deref() == Ok(b"small"))
+    }
+
+    in_a_child("a_rebuild_needs_no_room_for_a_file_of_the_image", || {
+        let (mount, _image) = mount_with_staged_file();
+        let image = NamedTempFile::new().expect("tempfile");
+        rebuild_image(&mount.fs, &mount.overlay, image.path()).expect("build the image");
+        let mount = Mount::open(image.path(), None).expect("open the image");
+        mount.overlay.create_file("/small", b"small".to_vec(), MODE);
+        let mount = dismount_refusing_from(STAGED, mount, DismountPolicy::Rebuild, is_output);
+        let OverlayLookup::Hit(entry) = mount.overlay.lookup("/small") else {
+            panic!("the staged file is gone");
+        };
+        assert_eq!(entry.content(), Some(&b"small"[..]));
     });
 }
