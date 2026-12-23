@@ -169,6 +169,19 @@ jobs:
       - name: no identity value is a sibling driver's
         run: python3 ../winfsp-fs-skeleton/scripts/check-identity.py .
 
+      # The independent reader of the images the rebuild writes (#55): the
+      # newest the runner's package manager has. Without it those tests fail.
+      - name: install erofs-utils (dump.erofs and fsck.erofs)
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install --quiet erofs-utils
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq erofs-utils >/dev/null
+          fi
+          dump.erofs --version
+
       - run: cargo check --locked --no-default-features
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       # The run below leaves `overlay-sidecar` off, and so has no sidecar to

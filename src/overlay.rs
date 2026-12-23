@@ -41,7 +41,8 @@ use std::sync::RwLock;
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum OverlayEntry {
-    /// File created in the overlay (no underlay counterpart).
+    /// File the overlay holds in its own right: created there, or moved
+    /// there. An underlay file at the same path is a different file.
     Created {
         content: Vec<u8>,
         mode: u16,
@@ -50,7 +51,8 @@ pub enum OverlayEntry {
     /// File from the underlay, modified in the overlay. We always store
     /// the FULL post-modification content so subsequent reads / writes
     /// don't have to consult the underlay again. The original underlay
-    /// inode is unaffected.
+    /// inode is unaffected, and a rebuild takes the ownership and xattrs
+    /// from it, so this is only ever used at that inode's own path.
     Modified {
         content: Vec<u8>,
         mode: u16,
@@ -191,6 +193,8 @@ impl Overlay {
     /// resolved the new full-file bytes. If the path was previously
     /// marked Created we keep it as Created (a brand-new file's
     /// subsequent writes are still creations from the underlay's POV).
+    /// A path that was deleted, or that is below a deleted directory, is
+    /// Created too: the underlay file there is gone.
     pub fn write_file(&self, path: &str, content: Vec<u8>, mode: u16) {
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
@@ -198,30 +202,28 @@ impl Overlay {
         lift_recreated_ancestors(&mut map, &mut opaque, &key);
         opaque.remove(&key);
         let mtime = now_seconds();
-        match map.get(&key) {
-            // Brand-new file: stay Created so the rebuild path emits it
-            // as a fresh inode rather than carrying over an underlay one.
-            Some(OverlayEntry::Created { .. }) => {
-                map.insert(
-                    key,
-                    OverlayEntry::Created {
-                        content,
-                        mode,
-                        mtime,
-                    },
-                );
-            }
-            _ => {
-                map.insert(
-                    key,
-                    OverlayEntry::Modified {
-                        content,
-                        mode,
-                        mtime,
-                    },
-                );
-            }
-        }
+        // `lift_recreated_ancestors` made every deleted ancestor opaque.
+        let underlay_hidden = has_opaque_ancestor(&opaque, &key);
+        let entry = match map.get(&key) {
+            Some(OverlayEntry::Modified { .. }) => OverlayEntry::Modified {
+                content,
+                mode,
+                mtime,
+            },
+            None if !underlay_hidden => OverlayEntry::Modified {
+                content,
+                mode,
+                mtime,
+            },
+            // Brand-new file: the rebuild path emits it as a fresh inode
+            // rather than carrying over an underlay one.
+            _ => OverlayEntry::Created {
+                content,
+                mode,
+                mtime,
+            },
+        };
+        map.insert(key, entry);
     }
 
     /// Stage `path` as a brand-new file (no underlay counterpart).
@@ -546,6 +548,20 @@ fn rename_subtree_locked(
             to.to_string()
         } else {
             format!("{to}/{}", &old_key[from_prefix.len()..])
+        };
+        // The underlay file at the new path, if there is one, is not the
+        // file this entry modified.
+        let entry = match entry {
+            OverlayEntry::Modified {
+                content,
+                mode,
+                mtime,
+            } => OverlayEntry::Created {
+                content,
+                mode,
+                mtime,
+            },
+            other => other,
         };
         map.insert(new_key, entry);
         map.insert(old_key, OverlayEntry::Deleted);
