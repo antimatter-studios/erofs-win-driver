@@ -371,7 +371,7 @@ impl Mount {
             .checked_add(buf.len() as u64)
             .ok_or("offset+len overflow")?;
         if end > content.len() as u64 {
-            content.resize(end as usize, 0);
+            crate::overlay::resize_content(&mut content, end)?;
         }
         content[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
         self.overlay.write_file(unix_path, content, mode);
@@ -411,7 +411,7 @@ impl Mount {
                 Err(_) => return Err("set_size on missing path"),
             },
         };
-        content.resize(new_size as usize, 0);
+        crate::overlay::resize_content(&mut content, new_size)?;
         self.overlay.write_file(unix_path, content, mode);
         Ok(())
     }
@@ -1502,7 +1502,8 @@ mod winfsp_adapter {
     use std::sync::Mutex;
     use widestring::U16CStr;
     use windows::Win32::Foundation::{
-        STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST, STATUS_MEDIA_WRITE_PROTECTED,
+        STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST,
+        STATUS_MEDIA_WRITE_PROTECTED,
         STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT, STATUS_OBJECT_NAME_COLLISION,
         STATUS_OBJECT_NAME_NOT_FOUND,
     };
@@ -2195,7 +2196,7 @@ mod winfsp_adapter {
             }
             // Unconstrained: extend the buffer if the write goes past EOF.
             if end > content.len() as u64 {
-                content.resize(end as usize, 0);
+                crate::overlay::resize_content(&mut content, end).map_err(|_| STATUS_DISK_FULL)?;
             }
             content[effective_offset as usize..effective_offset as usize + buffer.len()]
                 .copy_from_slice(buffer);
@@ -2220,7 +2221,7 @@ mod winfsp_adapter {
                 return Err(STATUS_INVALID_DEVICE_REQUEST.into());
             }
             let (mut content, mode) = self.read_full(&context.unix_path)?;
-            content.resize(new_size as usize, 0);
+            crate::overlay::resize_content(&mut content, new_size).map_err(|_| STATUS_DISK_FULL)?;
             self.mount
                 .overlay
                 .write_file(&context.unix_path, content, mode);
