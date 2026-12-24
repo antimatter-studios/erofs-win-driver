@@ -108,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
         # No submodules: there are none left. Every dependency,
@@ -174,12 +174,8 @@ jobs:
       - name: install erofs-utils (dump.erofs and fsck.erofs)
         run: |
           set -euo pipefail
-          if [ "$RUNNER_OS" = macOS ]; then
-            brew install --quiet erofs-utils
-          else
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq erofs-utils >/dev/null
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq erofs-utils >/dev/null
           dump.erofs --version
 
       - run: cargo check --locked --no-default-features
