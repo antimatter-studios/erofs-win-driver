@@ -881,7 +881,7 @@ fn write_sidecar(overlay: &Overlay, path: &Path) -> Result<()> {
 fn write_sidecar(_overlay: &Overlay, path: &Path) -> Result<()> {
     bail!(
         "--scratch-sidecar requires the `overlay-sidecar` feature; rebuild with \
-         `cargo build --features overlay-sidecar` (requested path: {})",
+         `cargo build --release --features mount,service,overlay-sidecar` (requested path: {})",
         path.display()
     );
 }

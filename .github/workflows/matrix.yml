@@ -197,14 +197,14 @@ jobs:
           Restart-Service sshd
           & "$env:ProgramFiles\Git\bin\bash.exe" -c 'ssh-keyscan -H localhost >> ~/.ssh/known_hosts 2>/dev/null'
 
-      - name: build the driver (mount) where the ops look for it
+      - name: build the driver (mount, service) where the ops look for it
         if: inputs.installer == ''
         shell: bash
         env:
           BINDGEN_EXTRA_CLANG_ARGS: -D__AVX512F__=0 -D__AVX512BW__=0 -D__AVX512CD__=0 -D__AVX512DQ__=0 -D__AVX512VL__=0 -D__AVX512VBMI__=0 -D__AVX512VBMI2__=0
         run: |
           set -euo pipefail
-          cargo build --release --locked --features mount,overlay-sidecar --target x86_64-pc-windows-gnullvm
+          cargo build --release --locked --features mount,service,overlay-sidecar --target x86_64-pc-windows-gnullvm
           # The ops run {vm.workdir}/target/release/erofs.exe, and the host
           # verifiers target/release/erofs -- a native build's layout.
           mkdir -p target/release

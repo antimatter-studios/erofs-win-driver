@@ -309,9 +309,9 @@ jobs:
             target
           key: windows-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: cargo check --features mount,service
+      - name: cargo check --features mount,service,overlay-sidecar
         shell: pwsh
-        run: cargo check --locked --features mount,service --target x86_64-pc-windows-gnullvm
+        run: cargo check --locked --features mount,overlay-sidecar,service --target x86_64-pc-windows-gnullvm
 
       # Replacing a link, and a file that the mount still has open, is
       # Windows' own behaviour (#68).

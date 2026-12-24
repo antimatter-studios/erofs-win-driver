@@ -44,7 +44,7 @@ env_prefix = "$env:LIBCLANG_PATH = 'C:\\Program Files\\LLVM\\bin';"
 
 [run]
 image_dir = "${HOST_IMAGE_DIR:-diskimages}"
-vm_build_command = "cargo build --release --features mount,overlay-sidecar"
+vm_build_command = "cargo build --release --features mount,service,overlay-sidecar"
 
 # ── Image ────────────────────────────────────────────────────────────────
 
