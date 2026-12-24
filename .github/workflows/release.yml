@@ -328,28 +328,14 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
-    env:
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
-      PACKAGE: AntimatterStudios.erofs-win-driver
     steps:
+      - uses: actions/checkout@v4
+      # wingetcreate runs holding the token, so the script checks the newest
+      # one against the SHA-256 its publisher's release lists before it runs,
+      # and retries the downloads (tests/verified_wingetcreate.rs).
       - name: submit, or say why not
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not $env:WINGET_TOKEN) {
-            Write-Host "::notice::WINGET_TOKEN is not configured, so this version is not submitted to winget. A token that can push to the winget-pkgs fork, saved as the WINGET_TOKEN secret, makes every later release submit itself."
-            exit 0
-          }
-          $manifests = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/a/AntimatterStudios/erofs-win-driver"
-          try {
-            Invoke-RestMethod $manifests -Headers @{ Authorization = "Bearer $env:WINGET_TOKEN" } | Out-Null
-          } catch {
-            Write-Host "::notice::$env:PACKAGE is not in winget-pkgs yet. The first version is submitted by hand (winget/ holds its manifests); every later version is submitted from here."
-            exit 0
-          }
-          $version = '${{ github.ref_name }}'.TrimStart('v')
-          $base = "https://github.com/${{ github.repository }}/releases/download/v$version"
-          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
-          .\wingetcreate.exe update $env:PACKAGE --version $version `
-            --urls "$base/erofs-win-driver-$version-x64-Setup.exe|x64" "$base/erofs-win-driver-$version-arm64-Setup.exe|arm64" `
-            --submit --token $env:WINGET_TOKEN
+        shell: bash
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          GITHUB_API_TOKEN: ${{ github.token }}
+        run: bash scripts/submit-winget.sh "$GITHUB_REF_NAME"
