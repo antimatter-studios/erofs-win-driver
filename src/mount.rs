@@ -735,9 +735,10 @@ impl Mount {
     /// Mount this filesystem on a Windows drive letter / empty
     /// directory. Blocks until the user presses Ctrl-C.
     ///
-    /// Stub on non-Windows hosts: prints a diagnostic and exits.
-    /// Cross-compile / cargo-check on macOS / Linux still succeed so
-    /// the rest of the CLI stays usable as a development tool.
+    /// A build without the `mount` feature, or for a target other than
+    /// Windows, has no WinFsp mount and returns an error naming what is
+    /// missing. It still compiles, so the rest of the CLI stays usable
+    /// as a development tool.
     pub fn run(self, mount_point: &str) -> Result<()> {
         if let Some(selection) = &self.selection {
             println!("erofs: mounting {selection}");
@@ -850,8 +851,14 @@ fn tombstone_underlay_prefix(
 
 #[cfg(not(all(windows, feature = "mount")))]
 fn run_impl(_mount: Mount, _mount_point: &str) -> Result<()> {
-    eprintln!("erofs: WinFsp mount only supported on Windows (with --features mount).");
-    Ok(())
+    let missing = if cfg!(feature = "mount") {
+        "the target is not Windows"
+    } else {
+        "the `mount` feature is not enabled"
+    };
+    bail!(
+        "erofs: this build has no WinFsp mount: {missing} (it needs Windows and --features mount)"
+    )
 }
 
 #[cfg(all(windows, feature = "mount"))]
