@@ -189,7 +189,7 @@ jobs:
             Select-String -Path $f -Pattern '_ReadWriteBarrier' | Select-Object LineNumber, Line | Format-Table -AutoSize
           }
 
-      - name: cargo build --release --features mount,service
+      - name: cargo build --release --features mount,service,overlay-sidecar
         shell: pwsh
         env:
           # Defang AVX-512 intrinsic header compilation -- cross-version
@@ -198,7 +198,7 @@ jobs:
           # is safe.
           BINDGEN_EXTRA_CLANG_ARGS: -D__AVX512F__=0 -D__AVX512BW__=0 -D__AVX512CD__=0 -D__AVX512DQ__=0 -D__AVX512VL__=0 -D__AVX512VBMI__=0 -D__AVX512VBMI2__=0
         run: |
-          cargo build --release --features mount,service --target ${{ matrix.rust_target }}
+          cargo build --release --features mount,service,overlay-sidecar --target ${{ matrix.rust_target }}
           $exe = "target\${{ matrix.rust_target }}\release\erofs.exe"
           if (-not (Test-Path $exe)) { throw "Build did not produce $exe" }
           "Built $exe ($((Get-Item $exe).Length) bytes)"

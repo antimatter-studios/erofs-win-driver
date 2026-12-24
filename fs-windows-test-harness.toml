@@ -44,7 +44,7 @@ env_prefix = "$env:LIBCLANG_PATH = 'C:\\Program Files\\LLVM\\bin';"
 
 [run]
 image_dir = "${HOST_IMAGE_DIR:-diskimages}"
-vm_build_command = "cargo build --release --features mount"
+vm_build_command = "cargo build --release --features mount,overlay-sidecar"
 
 # ── Image ────────────────────────────────────────────────────────────────
 
@@ -90,6 +90,20 @@ expect_exit = 0
 [ops.win-cat-via-mount]
 host = "vm"
 command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.harness_root}/scripts/vm/win-cat-via-mount.ps1' -BinaryCmd '{vm.workdir}/target/release/erofs.exe mount {vm.workdir}/{scenario.image} --drive {step.drive}: {step.extra?}' -ReadyLine 'erofs mounted at' -Drive '{step.drive}' -Path '{step.path}' -ExpectContent '{step.expect_content?}' -ExpectSize '{step.expect_size?}' -ExpectSha256 '{step.expect_sha256?}'"
+expect_exit = 0
+
+# ── The --scratch-sidecar dismount policy (this repository's own ops) ─────
+
+[ops.erofs-sidecar-dismount]
+# Mounts, changes files, unmounts with Ctrl-C: the policy runs only on a
+# dismount the driver sees, never on the taskkill the harness's ops end with.
+host = "vm"
+command = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{vm.workdir}/scripts/fs-windows-test-harness/erofs-sidecar-dismount.ps1' -Binary '{vm.workdir}/target/release/erofs.exe' -Image '{vm.workdir}/{scenario.image}' -Drive '{step.drive}' -Sidecar '{vm.workdir}/erofs-sidecar.json'"
+expect_exit = 0
+
+[ops.erofs-sidecar-verify]
+host = "host"
+command = "python3 scripts/fs-windows-test-harness/verify-sidecar.py {image_dir}/{run_id}/erofs-sidecar.json"
 expect_exit = 0
 
 [mount]
