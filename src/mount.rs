@@ -171,21 +171,26 @@ impl Mount {
     /// 1024 bytes free, so a bare volume can carry a boot sector that reads
     /// as a partition table.
     fn open_detected(image: &Path) -> Result<Self> {
-        let src = FileSource::open(image)?;
-        if holds_erofs(&src, 0) {
+        Self::open_detected_on(Arc::new(FileSource::open(image)?), image)
+    }
+
+    /// [`open_detected`](Self::open_detected) on an opened disk. `image` is
+    /// the path the disk was opened from.
+    fn open_detected_on(src: Arc<dyn BlockSource>, image: &Path) -> Result<Self> {
+        if holds_erofs(src.as_ref(), 0) {
             return Self::open_direct(image);
         }
-        let parts = match partition::list_from_source(&src) {
+        let parts = match partition::list_from_source(src.as_ref()) {
             Ok(parts) if !parts.is_empty() => parts,
             // Not partitioned either: report what is wrong with the volume.
             _ => return Self::open_direct(image),
         };
         let found: Vec<usize> = (1..=parts.len())
             .filter(|n| {
-                parts[n - 1]
-                    .start_lba
-                    .checked_mul(512)
-                    .is_some_and(|base| holds_erofs(&src, base))
+                let p = &parts[n - 1];
+                p.start_lba
+                    .checked_mul(p.sector_size)
+                    .is_some_and(|base| holds_erofs(src.as_ref(), base))
             })
             .collect();
         let Some(&first) = found.first() else {
@@ -195,7 +200,7 @@ impl Mount {
                 partition_lines(&parts)
             );
         };
-        let mut mount = Self::open_partition(image, first)?;
+        let mut mount = Self::open_partition_on(src, image, first)?;
         let mut selection = format!("partition {first} of {}", image.display());
         if found.len() > 1 {
             let all: Vec<String> = found.iter().map(usize::to_string).collect();
@@ -2775,6 +2780,27 @@ mod tests {
         let m = Mount::open(tf.path(), Some(0)).expect("open part=0");
         let root = m.fs.root_inode().expect("root");
         assert!(root.is_dir());
+    }
+
+    /// Counted in 512-byte sectors, partition 1 (LBA 32) is probed where
+    /// nothing is and partition 2 (LBA 256) where partition 1 starts, so a
+    /// fixed 512 selects partition 2 without an error (#109).
+    #[test]
+    fn no_partition_named_on_a_4096_byte_sector_disk_opens_the_first_volume() {
+        let first = volume_holding(b"the first volume");
+        let second = volume_holding(b"the second volume");
+        let disk = gpt_disk_4kn(32, &[(32, &first), (256, &second)]);
+
+        let mount = Mount::open_detected_on(Arc::new(Disk4Kn(disk)), Path::new("4Kn disk"))
+            .expect("open the first EROFS partition");
+        let got = mount.read_path("/volume").expect("read /volume");
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            "the first volume",
+            "a mount without --part selected {:?}",
+            mount.selection
+        );
+        assert_eq!(mount.partition, Some(1));
     }
 
     #[test]
