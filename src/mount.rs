@@ -245,7 +245,12 @@ impl Mount {
     /// volume. Bounds-checks the partition geometry against the device
     /// size before handing the slice to `Filesystem::open`.
     pub fn open_partition(image: &Path, n: usize) -> Result<Self> {
-        let src: Arc<dyn BlockSource> = Arc::new(FileSource::open(image)?);
+        Self::open_partition_on(Arc::new(FileSource::open(image)?), image, n)
+    }
+
+    /// [`open_partition`](Self::open_partition) on an opened disk. `image`
+    /// is the path the disk was opened from.
+    fn open_partition_on(src: Arc<dyn BlockSource>, image: &Path, n: usize) -> Result<Self> {
         let parts = partition::list_from_source(src.as_ref())
             .with_context(|| format!("listing partitions in {}", image.display()))?;
         if parts.is_empty() {
@@ -262,8 +267,8 @@ impl Mount {
                 p.start_lba
             )
         };
-        let base = p.start_lba.checked_mul(512).ok_or_else(overflows)?;
-        let len = p.num_sectors.checked_mul(512).ok_or_else(overflows)?;
+        let base = p.start_lba.checked_mul(p.sector_size).ok_or_else(overflows)?;
+        let len = p.num_sectors.checked_mul(p.sector_size).ok_or_else(overflows)?;
         let end = base.checked_add(len).ok_or_else(overflows)?;
         if end > src.size() {
             bail!(
@@ -2799,6 +2804,107 @@ mod tests {
         assert!(
             r.is_err(),
             "expected partition open to fail on a non-partitioned image"
+        );
+    }
+
+    /// An in-memory disk with 4096-byte logical sectors. A regular file
+    /// always counts 512, so only a raw device or this one has them.
+    struct Disk4Kn(Vec<u8>);
+
+    impl BlockSource for Disk4Kn {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let start = usize::try_from(offset).expect("offset fits usize");
+            let bytes = start
+                .checked_add(buf.len())
+                .and_then(|end| self.0.get(start..end))
+                .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            buf.copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn sector_size(&self) -> u64 {
+            4096
+        }
+    }
+
+    /// An EROFS volume of 4096-byte blocks holding one file, `/volume`.
+    fn volume_holding(data: &[u8]) -> Vec<u8> {
+        use fs_erofs::mkfs::{build_image, Node, NodeMeta, DEFAULT_DIR_MODE, DEFAULT_FILE_MODE};
+        let file = Node::File {
+            mode: DEFAULT_FILE_MODE,
+            data: data.to_vec(),
+            meta: NodeMeta::default(),
+            xattrs: Vec::new(),
+        };
+        let root = Node::Dir {
+            mode: DEFAULT_DIR_MODE,
+            entries: [("volume".to_string(), file)].into(),
+            meta: NodeMeta::default(),
+            xattrs: Vec::new(),
+        };
+        build_image(root, 12).expect("build the EROFS volume")
+    }
+
+    /// A GPT disk of 4096-byte sectors whose partitions start at the given
+    /// LBAs, `sectors` long each: the protective MBR, the header at LBA 1
+    /// and the entry array at LBA 2.
+    fn gpt_disk_4kn(sectors: u64, volumes: &[(u64, &[u8])]) -> Vec<u8> {
+        const SECTOR: usize = 4096;
+        /// "Linux filesystem data", as on disk.
+        const GUID_LINUX: [u8; 16] = [
+            0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47,
+            0x7D, 0xE4,
+        ];
+        let mut disk = vec![0u8; 512 * SECTOR];
+        disk[450] = 0xEE;
+        disk[454..458].copy_from_slice(&1u32.to_le_bytes());
+        disk[458..462].copy_from_slice(&511u32.to_le_bytes());
+        disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let header = &mut disk[SECTOR..];
+        header[0..8].copy_from_slice(b"EFI PART");
+        header[12..16].copy_from_slice(&92u32.to_le_bytes());
+        header[72..80].copy_from_slice(&2u64.to_le_bytes());
+        header[80..84].copy_from_slice(&128u32.to_le_bytes());
+        header[84..88].copy_from_slice(&128u32.to_le_bytes());
+        for (i, (lba, volume)) in volumes.iter().enumerate() {
+            let entry = &mut disk[2 * SECTOR + i * 128..];
+            entry[0..16].copy_from_slice(&GUID_LINUX);
+            entry[32..40].copy_from_slice(&lba.to_le_bytes());
+            entry[40..48].copy_from_slice(&(lba + sectors - 1).to_le_bytes());
+            assert!(volume.len() <= sectors as usize * SECTOR, "volume too big");
+            let start = *lba as usize * SECTOR;
+            disk[start..start + volume.len()].copy_from_slice(volume);
+        }
+        disk
+    }
+
+    /// Partition 2 starts at LBA 256. Counted in 512-byte sectors that is
+    /// byte 131072, where partition 1 starts (LBA 32 of 4096 bytes), so a
+    /// fixed 512 opens the other volume without an error (#81). The second
+    /// volume is longer than its sector count times 512, so a length still
+    /// counted that way cuts its file short.
+    #[test]
+    fn a_partition_on_a_4096_byte_sector_disk_opens_its_own_volume() {
+        const SECTORS: u64 = 32;
+        let first = volume_holding(b"the first volume");
+        let data = b"the second volume\n".repeat(4096);
+        let second = volume_holding(&data);
+        assert!(second.len() > SECTORS as usize * 512);
+        let disk = gpt_disk_4kn(SECTORS, &[(32, &first), (256, &second)]);
+
+        let mount = Mount::open_partition_on(Arc::new(Disk4Kn(disk)), Path::new("4Kn disk"), 2)
+            .expect("open partition 2");
+        let got = mount.read_path("/volume").expect("read /volume");
+        assert!(
+            got == data,
+            "--part 2 read another volume: {} bytes starting {:?}, want {} bytes",
+            got.len(),
+            String::from_utf8_lossy(&got[..got.len().min(17)]),
+            data.len()
         );
     }
 
