@@ -481,7 +481,8 @@ impl Mount {
     /// Create an empty file, or a directory, at `unix_path` in the overlay.
     /// This is what the WinFsp `create` callback calls. Refused with
     /// `"already exists"` where the merged view has something there, and
-    /// with `"not a directory"` below anything that is not a directory.
+    /// with `"not a directory"` below anything that is not a directory, and
+    /// with `"parent not found"` below a parent that never existed.
     pub fn create_path(
         &self,
         unix_path: &str,
@@ -505,9 +506,10 @@ impl Mount {
     }
 
     /// Refuse a normalised path with an ancestor that the merged view has as
-    /// anything but a directory. Nothing beneath such an ancestor is
-    /// reachable, and a rebuild drops whatever is staged there. An ancestor
-    /// that does not exist is not refused: the overlay recreates deleted ones.
+    /// anything but a directory, or that never existed. Nothing beneath such
+    /// an ancestor is reachable, and a rebuild drops whatever is staged there.
+    /// An ancestor deleted in the mount is not refused: the overlay recreates
+    /// it, and every directory below it on the way to the path.
     fn check_ancestors_are_dirs(&self, key: &str) -> std::result::Result<(), &'static str> {
         for (end, _) in key.match_indices('/').skip(1) {
             let ancestor = &key[..end];
@@ -516,7 +518,7 @@ impl Mount {
                 OverlayLookup::Deleted => return Ok(()),
                 OverlayLookup::Miss => match self.fs.lookup_path(ancestor) {
                     Ok(inode) => inode.is_dir(),
-                    Err(fs_erofs::Error::NotFound) => return Ok(()),
+                    Err(fs_erofs::Error::NotFound) => return Err("parent not found"),
                     Err(_) => return Err("parent: underlay lookup error"),
                 },
             };
@@ -540,7 +542,8 @@ impl Mount {
     /// tombstoned. When `replace_if_exists` is true an existing
     /// destination subtree is replaced; when false it collides with
     /// `"already exists"`. A destination below anything that is not a
-    /// directory is refused before anything is staged.
+    /// directory, or below a parent that never existed, is refused before
+    /// anything is staged.
     pub fn rename_path(
         &self,
         from: &str,
@@ -1613,7 +1616,7 @@ mod winfsp_adapter {
         STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST,
         STATUS_MEDIA_WRITE_PROTECTED,
         STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT, STATUS_OBJECT_NAME_COLLISION,
-        STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -2218,6 +2221,8 @@ mod winfsp_adapter {
             self.mount.create_path(&unix_path, is_dir).map_err(|err| {
                 let status = if err.contains("already exists") {
                     STATUS_OBJECT_NAME_COLLISION
+                } else if err.contains("parent not found") {
+                    STATUS_OBJECT_PATH_NOT_FOUND
                 } else if err.contains("not a directory") {
                     STATUS_NOT_A_DIRECTORY
                 } else {
@@ -2376,6 +2381,8 @@ mod winfsp_adapter {
                 .map_err(|err| {
                     let status = if err.contains("already exists") {
                         STATUS_OBJECT_NAME_COLLISION
+                    } else if err.contains("parent not found") {
+                        STATUS_OBJECT_PATH_NOT_FOUND
                     } else if err.contains("not found") {
                         STATUS_OBJECT_NAME_NOT_FOUND
                     } else if err.contains("not a directory") {
