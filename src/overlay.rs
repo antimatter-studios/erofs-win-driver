@@ -29,7 +29,10 @@
 //! adaptation of overlayfs / unionfs / fuse-overlayfs source.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::RwLock;
+
+use crate::image_file::ImageFile;
 
 /// Per-path overlay state. Each variant carries the full bytes / metadata
 /// the read-side callbacks need so a `Hit` is self-contained — neither
@@ -152,6 +155,9 @@ pub struct Overlay {
     /// Their old underlay subtree stays hidden, while overlay-created
     /// children beneath them remain visible.
     opaque_dirs: RwLock<BTreeSet<String>>,
+    /// The file the overlay lies over, which a dismount's output must not
+    /// replace. `None` for a device, or if there is no underlay.
+    image: Option<ImageFile>,
 }
 
 impl Default for Overlay {
@@ -167,7 +173,20 @@ impl Overlay {
         Self {
             entries: RwLock::new(BTreeMap::new()),
             opaque_dirs: RwLock::new(BTreeSet::new()),
+            image: None,
         }
+    }
+
+    /// An empty overlay over the image at `image`, a file or a device.
+    pub fn over(image: &Path) -> Self {
+        Self {
+            image: ImageFile::new(image),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn image(&self) -> Option<&ImageFile> {
+        self.image.as_ref()
     }
 
     /// Number of paths covered by the overlay (positive entries +

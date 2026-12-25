@@ -1,5 +1,6 @@
 //! A `--scratch-sidecar` or `--scratch-rebuild` path that becomes a link to
-//! the image while the volume is mounted does not cost the image (#68).
+//! the image while the volume is mounted does not cost the image (#68), and nor
+//! does one whose directory becomes a link to the image's directory (#70).
 //!
 //! The path is chosen before the mount and written at the dismount, which can
 //! be hours later. No check made before the mount can see what it is by then.
@@ -46,6 +47,7 @@ const SIDECAR: Choice = Choice {
 
 struct Mounted {
     dir: tempfile::TempDir,
+    output: PathBuf,
     image: Vec<u8>,
     choice: Choice,
     mount: Mount,
@@ -54,6 +56,16 @@ struct Mounted {
 impl Mounted {
     /// Mount `disk.img` with `output` as the output path, and stage a change.
     fn new(choice: Choice, old_output: Option<&[u8]>) -> Self {
+        Self::with_output(choice, Path::new("output"), old_output)
+    }
+
+    /// The same with `out/<name>` as the output path, `out` being an ordinary
+    /// empty directory beside the image.
+    fn with_output_in_out(choice: Choice, name: &str) -> Self {
+        Self::with_output(choice, &Path::new("out").join(name), None)
+    }
+
+    fn with_output(choice: Choice, relative: &Path, old_output: Option<&[u8]>) -> Self {
         let file = Node::File {
             mode: DEFAULT_FILE_MODE,
             data: BEFORE.to_vec(),
@@ -69,18 +81,20 @@ impl Mounted {
         let image = build_image(root, 12).expect("build the image");
         let dir = tempfile::tempdir().expect("a scratch directory");
         fs::write(dir.path().join("disk.img"), &image).expect("write the image");
-        let output = dir.path().join("output");
+        let output = dir.path().join(relative);
+        fs::create_dir_all(output.parent().expect("its directory")).expect("create it");
         if let Some(bytes) = old_output {
             fs::write(&output, bytes).expect("write the earlier output");
         }
         let mount = Mount::open_direct(&dir.path().join("disk.img"))
             .expect("open the image")
-            .with_dismount_policy((choice.policy)(output));
+            .with_dismount_policy((choice.policy)(output.clone()));
         mount
             .write_path("/a.txt", 0, STAGED)
             .expect("stage a change");
         Self {
             dir,
+            output,
             image,
             choice,
             mount,
@@ -101,11 +115,14 @@ impl Mounted {
         );
         for entry in fs::read_dir(self.dir.path()).expect("list the directory") {
             let name = entry.expect("a directory entry").file_name();
-            assert!(name == "disk.img" || name == "output", "left {name:?}");
+            assert!(
+                name == "disk.img" || name == "output" || name == "out",
+                "left {name:?}"
+            );
         }
         if result.is_ok() {
             assert!(
-                (self.choice.is_output)(&self.path("output")),
+                (self.choice.is_output)(&self.output),
                 "the dismount reported a write that did not happen"
             );
         }
@@ -158,6 +175,52 @@ fn stays_a_file(choice: Choice) {
         .expect("write over an earlier output");
 }
 
+/// `out` becomes a link to the image's directory, so that the output path names
+/// the image itself and not a link to it.
+fn directory_becomes_a_link(choice: Choice, link: fn(&Path, &Path)) {
+    let m = Mounted::with_output_in_out(choice, "disk.img");
+    fs::remove_dir(m.path("out")).expect("remove the empty directory");
+    link(m.dir.path(), &m.path("out"));
+    let error = m
+        .dismount()
+        .expect_err("writing there would replace the image");
+    let error = format!("{error:#}");
+    assert!(error.contains("were not saved"), "{error}");
+}
+
+/// Only the image is refused. Through the same link, another name is written,
+/// and so is a name that is a hard link to the image, which keeps its own.
+fn other_names_through_the_link_are_written(choice: Choice, link: fn(&Path, &Path)) {
+    let m = Mounted::with_output_in_out(choice, "output");
+    m.dismount().expect("write in an ordinary directory");
+    fs::remove_dir_all(m.path("out")).expect("remove the directory");
+    link(m.dir.path(), &m.path("out"));
+    m.dismount().expect("write a new file beside the image");
+    fs::remove_file(&m.output).expect("remove the output");
+    hard_link_to_image(&m.output, &m.path("disk.img"));
+    m.dismount().expect("replace the hard link");
+}
+
+fn symlink_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("make a symlink");
+    // Needs an administrator, as a CI runner is, or developer mode.
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(target, link).expect("make a symlink");
+}
+
+/// A junction needs no administrator.
+#[cfg(windows)]
+fn junction(target: &Path, link: &Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("run mklink");
+    assert!(made.status.success(), "mklink /J failed: {made:?}");
+}
+
 macro_rules! for_option {
     ($option:ident, $choice:expr) => {
         mod $option {
@@ -186,6 +249,28 @@ macro_rules! for_option {
             #[test]
             fn an_ordinary_file_is_written_over() {
                 stays_a_file($choice);
+            }
+
+            #[test]
+            fn a_directory_that_becomes_a_symlink_to_the_images_directory() {
+                directory_becomes_a_link($choice, symlink_dir);
+            }
+
+            #[cfg(windows)]
+            #[test]
+            fn a_directory_that_becomes_a_junction_to_the_images_directory() {
+                directory_becomes_a_link($choice, junction);
+            }
+
+            #[test]
+            fn another_file_is_written_through_a_directory_symlink() {
+                other_names_through_the_link_are_written($choice, symlink_dir);
+            }
+
+            #[cfg(windows)]
+            #[test]
+            fn another_file_is_written_through_a_junction() {
+                other_names_through_the_link_are_written($choice, junction);
             }
         }
     };
