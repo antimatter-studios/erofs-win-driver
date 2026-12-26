@@ -41,7 +41,7 @@ fn meta((mtime, mtime_nsec): Time) -> NodeMeta {
     }
 }
 
-fn file(time: Time, data: &[u8]) -> Node {
+fn file(time: Time, data: &[u8]) -> Node<'static> {
     Node::File {
         mode: FILE_MODE,
         data: data.to_vec(),
@@ -50,7 +50,7 @@ fn file(time: Time, data: &[u8]) -> Node {
     }
 }
 
-fn dir(time: Time, entries: Vec<(&str, Node)>) -> Node {
+fn dir(time: Time, entries: Vec<(&str, Node<'static>)>) -> Node<'static> {
     Node::Dir {
         mode: DIR_MODE,
         entries: entries

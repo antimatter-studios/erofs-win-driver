@@ -21,7 +21,7 @@ use fs_erofs::Filesystem;
 const ROOT_LINK_MODE: u16 = 0o120777;
 const NESTED_LINK_MODE: u16 = 0o120700;
 
-fn file(data: &[u8]) -> Node {
+fn file(data: &[u8]) -> Node<'static> {
     Node::File {
         mode: DEFAULT_FILE_MODE,
         data: data.to_vec(),
@@ -30,7 +30,7 @@ fn file(data: &[u8]) -> Node {
     }
 }
 
-fn symlink(target: &str, mode: u16) -> Node {
+fn symlink(target: &str, mode: u16) -> Node<'static> {
     Node::Symlink {
         mode,
         target: target.to_string(),
@@ -178,8 +178,9 @@ fn a_rebuild_rejects_a_non_utf8_symlink_target() {
 /// path, rather than being left out of the new image.
 #[test]
 fn a_rebuild_fails_when_a_symlink_target_cannot_be_read() {
-    // A target longer than an inline tail so it lives in its own block.
-    let target = "t".repeat(300);
+    // A target longer than an inline tail so it lives in its own block: with
+    // the inode it is more than the 4096 bytes of one.
+    let target = "t".repeat(4090);
     let mut root = BTreeMap::new();
     root.insert(
         "long-link".to_string(),

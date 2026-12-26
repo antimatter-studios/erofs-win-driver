@@ -20,7 +20,7 @@ use fs_erofs::mkfs::{build_image, Node, NodeMeta, DEFAULT_DIR_MODE, DEFAULT_FILE
 
 type Tree = BTreeMap<String, Vec<u8>>;
 
-fn file(data: &[u8]) -> Node {
+fn file(data: &[u8]) -> Node<'static> {
     Node::File {
         mode: DEFAULT_FILE_MODE,
         data: data.to_vec(),
@@ -29,7 +29,7 @@ fn file(data: &[u8]) -> Node {
     }
 }
 
-fn dir(entries: Vec<(&str, Node)>) -> Node {
+fn dir(entries: Vec<(&str, Node<'static>)>) -> Node<'static> {
     Node::Dir {
         mode: DEFAULT_DIR_MODE,
         entries: entries

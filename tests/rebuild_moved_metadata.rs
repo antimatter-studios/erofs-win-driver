@@ -63,7 +63,7 @@ fn xattrs_read(id: u32) -> Xattrs {
     ])
 }
 
-fn file(id: u32, data: &[u8]) -> Node {
+fn file(id: u32, data: &[u8]) -> Node<'static> {
     Node::File {
         mode: FILE_MODE,
         data: data.to_vec(),
@@ -72,7 +72,7 @@ fn file(id: u32, data: &[u8]) -> Node {
     }
 }
 
-fn dir(id: u32, entries: Vec<(&str, Node)>) -> Node {
+fn dir(id: u32, entries: Vec<(&str, Node<'static>)>) -> Node<'static> {
     Node::Dir {
         mode: DIR_MODE,
         entries: entries

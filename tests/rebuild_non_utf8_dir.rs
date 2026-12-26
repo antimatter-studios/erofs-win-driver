@@ -15,7 +15,7 @@ use erofs_win_driver::overlay::Overlay;
 use fs_erofs::mkfs::{build_image, Node, NodeMeta, DEFAULT_DIR_MODE, DEFAULT_FILE_MODE};
 use fs_erofs::Filesystem;
 
-fn file(data: &[u8]) -> Node {
+fn file(data: &[u8]) -> Node<'static> {
     Node::File {
         mode: DEFAULT_FILE_MODE,
         data: data.to_vec(),

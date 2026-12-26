@@ -39,9 +39,9 @@ vars:
   # an interactive credential prompt rather than a 404, so it reads as an
   # auth failure.
   FS_CORE_URL: https://github.com/antimatter-studios/rust-fs-core.git
-  FS_CORE_REF: v0.3.17
+  FS_CORE_REF: v0.4.6
   FS_EROFS_URL: https://github.com/antimatter-studios/rust-fs-erofs.git
-  FS_EROFS_REF: v0.5.0
+  FS_EROFS_REF: v0.6.0
   # Pinned to a commit on the skeleton's `main`, or a tag: never a floating
   # ref, and never a commit of an unmerged pull request, which GitHub may
   # drop. scripts/check-skeleton-pin.sh refuses the last in CI.

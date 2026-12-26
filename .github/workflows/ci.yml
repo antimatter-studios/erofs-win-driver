@@ -203,6 +203,8 @@ jobs:
       - run: cargo test --locked --no-default-features --features overlay-sidecar --test dismount_failure
       # What the sidecar says is gone (#120).
       - run: cargo test --locked --no-default-features --features overlay-sidecar --test sidecar_hidden_files
+      # The same for a sidecar written with no room for all of it (#115).
+      - run: cargo test --locked --no-default-features --features overlay-sidecar --test staged_content_is_not_copied
       - run: cargo test --locked --no-default-features
       # The steps above lint nothing behind `overlay-sidecar`, and test one file
       # of it. These two test and lint all of it (#71).

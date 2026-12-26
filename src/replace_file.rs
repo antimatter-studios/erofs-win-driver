@@ -6,14 +6,14 @@
 //! (#70).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::image_file::ImageFile;
 
-/// Make `path` a new file holding `bytes`.
+/// Make `path` a new file holding what `write` writes.
 ///
-/// The bytes go to a new file in the same directory, which is then renamed
+/// The output goes to a new file in the same directory, which is then renamed
 /// over `path`. A link there is replaced and what it points to is left alone.
 /// On an error, whatever was at `path` is still there and whole.
 ///
@@ -21,16 +21,20 @@ use crate::image_file::ImageFile;
 /// before the rename. On Windows the directory is held meanwhile, so that it
 /// cannot be swapped between the two. Elsewhere, where nothing is mounted, it
 /// still could be; so could the file itself, on any platform.
-pub(crate) fn replace_file(path: &Path, bytes: &[u8], image: Option<&ImageFile>) -> io::Result<()> {
+pub(crate) fn replace_file_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    image: Option<&ImageFile>,
+) -> io::Result<()> {
     let (path, _held) = settle(path)?;
     replace_with(
         &path,
-        |file| file.write_all(bytes),
+        write,
         || image.map_or(Ok(()), |image| image.refuse_to_replace(&path)),
     )
 }
 
-/// Fail if [`replace_file`] could not replace `path` as things are now.
+/// Fail if [`replace_file_with`] could not replace `path` as things are now.
 ///
 /// It takes the same steps, up to the first byte: what is at `path` is left
 /// as it was, and the new file made beside it is removed again.
@@ -161,6 +165,7 @@ fn create_beside(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(dir)
@@ -210,7 +215,7 @@ mod tests {
         let output = dir.path().join("output");
         let (leftover, _) = create_beside(&output, false).unwrap();
         fs::write(&leftover, b"leftover").unwrap();
-        replace_file(&output, b"new", None).unwrap();
+        replace_file_with(&output, |file| file.write_all(b"new"), None).unwrap();
         assert_eq!(fs::read(&output).unwrap(), b"new");
         assert_eq!(fs::read(&leftover).unwrap(), b"leftover");
     }
@@ -258,7 +263,7 @@ mod tests {
         let output = dir.path().join("output");
         fs::write(&output, b"earlier").unwrap();
         fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
-        replace_file(&output, b"new", None).unwrap();
+        replace_file_with(&output, |file| file.write_all(b"new"), None).unwrap();
         let mode = fs::metadata(&output).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
@@ -304,7 +309,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let (output, plain) = (dir.path().join("output"), dir.path().join("plain"));
-        replace_file(&output, b"new", None).unwrap();
+        replace_file_with(&output, |file| file.write_all(b"new"), None).unwrap();
         fs::write(&plain, b"new").unwrap();
         let mode = |path| fs::metadata(path).unwrap().permissions().mode();
         assert_eq!(mode(&output), mode(&plain));

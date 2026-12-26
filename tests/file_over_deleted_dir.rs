@@ -10,7 +10,7 @@ use std::fs;
 use erofs_win_driver::mount::{rebuild_image, Mount};
 use fs_erofs::mkfs::{build_image, Node, NodeMeta, DEFAULT_DIR_MODE, DEFAULT_FILE_MODE};
 
-fn file(data: &[u8]) -> Node {
+fn file(data: &[u8]) -> Node<'static> {
     Node::File {
         mode: DEFAULT_FILE_MODE,
         data: data.to_vec(),
@@ -19,7 +19,7 @@ fn file(data: &[u8]) -> Node {
     }
 }
 
-fn dir(entries: Vec<(&str, Node)>) -> Node {
+fn dir(entries: Vec<(&str, Node<'static>)>) -> Node<'static> {
     Node::Dir {
         mode: DEFAULT_DIR_MODE,
         entries: entries
