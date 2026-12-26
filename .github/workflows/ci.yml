@@ -29,6 +29,16 @@ on:
   # that triggers here.
   merge_group:
 
+# One run per head of a pull request (#123). A push that moves the head and the
+# base branch starts two runs of one commit, and the newer ends the older. The
+# head is in the group so that a later push does not end the run before it: a
+# red run has to stay visible. Any other run, the merge queue's and main's, is
+# alone in its group, because GitHub keeps one waiting run per group and would
+# replace the rest. tests/ci_concurrency.rs evaluates both expressions.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
