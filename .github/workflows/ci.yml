@@ -357,6 +357,11 @@ jobs:
         shell: pwsh
         run: cargo test --locked --no-default-features --features mount --target x86_64-pc-windows-gnullvm --test early_stop
 
+      # A unit test under `#[cfg(windows)]` is compiled nowhere else (#96).
+      - name: the library's unit tests, the Windows-only ones included
+        shell: pwsh
+        run: cargo test --locked --no-default-features --features overlay-sidecar --target x86_64-pc-windows-gnullvm --lib
+
   # THE MATRIX lives in matrix.yml, so the release can run the same matrix
   # against the driver its installer installs (#6). Here it runs against a
   # development build of this commit.
