@@ -109,6 +109,13 @@ pub enum OverlayEntry {
         content: FileContent,
         mode: u16,
         mtime: u64,
+        /// The nanoseconds of `mtime`: those of a moved entry that was not
+        /// modified, and 0 for a time taken in the mount.
+        #[cfg_attr(
+            feature = "overlay-sidecar",
+            serde(default, skip_serializing_if = "is_zero")
+        )]
+        mtime_nsec: u32,
         /// The underlay path of a moved file, which a rebuild takes the
         /// ownership and xattrs from. `None` for a new file.
         #[cfg_attr(
@@ -136,6 +143,12 @@ pub enum OverlayEntry {
     CreatedDir {
         mode: u16,
         mtime: u64,
+        /// As for `Created`.
+        #[cfg_attr(
+            feature = "overlay-sidecar",
+            serde(default, skip_serializing_if = "is_zero")
+        )]
+        mtime_nsec: u32,
         /// As for `Created`.
         #[cfg_attr(
             feature = "overlay-sidecar",
@@ -198,6 +211,21 @@ impl OverlayEntry {
             OverlayEntry::Deleted => 0,
         }
     }
+
+    /// The nanoseconds that go with [`OverlayEntry::mtime`].
+    pub fn mtime_nsec(&self) -> u32 {
+        match self {
+            OverlayEntry::Created { mtime_nsec, .. }
+            | OverlayEntry::CreatedDir { mtime_nsec, .. } => *mtime_nsec,
+            OverlayEntry::Modified { .. } | OverlayEntry::Deleted => 0,
+        }
+    }
+}
+
+/// Leaves a zero `mtime_nsec` out of the sidecar.
+#[cfg(feature = "overlay-sidecar")]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Tri-state lookup result. The WinFsp adapter dispatches on this:
@@ -328,6 +356,7 @@ impl Overlay {
                 content,
                 mode,
                 mtime,
+                mtime_nsec: 0,
                 origin: origin.clone(),
             },
             // Brand-new file: the rebuild path emits it as a fresh inode
@@ -336,6 +365,7 @@ impl Overlay {
                 content,
                 mode,
                 mtime,
+                mtime_nsec: 0,
                 origin: None,
             },
         };
@@ -347,16 +377,18 @@ impl Overlay {
     /// entry — a path that was previously Deleted then created again
     /// becomes Created (the tombstone is lifted).
     pub fn create_file(&self, path: &str, content: impl Into<FileContent>, mode: u16) {
-        self.stage_file(path, content, mode, None);
+        self.stage_file(path, content, mode, (now_seconds(), 0), None);
     }
 
     /// Stage `path` as a file moved there. `origin` is the underlay path
-    /// it had, or `None` for one the underlay never held.
+    /// it had, or `None` for one the underlay never held. `mtime` is the
+    /// seconds and nanoseconds it had: a move does not modify it.
     pub(crate) fn stage_file(
         &self,
         path: &str,
         content: impl Into<FileContent>,
         mode: u16,
+        (mtime, mtime_nsec): (u64, u32),
         origin: Option<String>,
     ) {
         let content = content.into();
@@ -370,7 +402,8 @@ impl Overlay {
             OverlayEntry::Created {
                 content,
                 mode,
-                mtime: now_seconds(),
+                mtime,
+                mtime_nsec,
                 origin,
             },
         );
@@ -379,17 +412,30 @@ impl Overlay {
     /// Stage `path` as a brand-new directory. Where the underlay is hidden
     /// it starts empty: entries left beneath it are dropped.
     pub fn create_dir(&self, path: &str, mode: u16) {
-        self.insert_dir(path, mode, None, false);
+        self.insert_dir(path, mode, (now_seconds(), 0), None, false);
     }
 
-    /// Stage `path` as a directory moved there; `origin` is as for
-    /// [`Overlay::stage_file`]. The entries beneath it stay: they moved
+    /// Stage `path` as a directory moved there; `mtime` and `origin` are as
+    /// for [`Overlay::stage_file`]. The entries beneath it stay: they moved
     /// there with it, and [`Overlay::rename_tree`] dropped any others.
-    pub(crate) fn stage_dir(&self, path: &str, mode: u16, origin: Option<String>) {
-        self.insert_dir(path, mode, origin, true);
+    pub(crate) fn stage_dir(
+        &self,
+        path: &str,
+        mode: u16,
+        mtime: (u64, u32),
+        origin: Option<String>,
+    ) {
+        self.insert_dir(path, mode, mtime, origin, true);
     }
 
-    fn insert_dir(&self, path: &str, mode: u16, origin: Option<String>, keep_children: bool) {
+    fn insert_dir(
+        &self,
+        path: &str,
+        mode: u16,
+        (mtime, mtime_nsec): (u64, u32),
+        origin: Option<String>,
+        keep_children: bool,
+    ) {
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
@@ -406,7 +452,8 @@ impl Overlay {
             key.clone(),
             OverlayEntry::CreatedDir {
                 mode,
-                mtime: now_seconds(),
+                mtime,
+                mtime_nsec,
                 origin,
                 opaque: false,
             },
@@ -432,6 +479,24 @@ impl Overlay {
         map.retain(|k, _| k == &key || !k.starts_with(&prefix));
         opaque.retain(|o| o != &key && !o.starts_with(&prefix));
         map.insert(key, OverlayEntry::Deleted);
+    }
+
+    /// Tombstone the underlay's entry at `path`, unless the overlay has an
+    /// entry there or beneath it: [`Overlay::delete`] would drop those. A
+    /// directory kept for what is beneath it still shows its other underlay
+    /// children, so the caller hides each of them too.
+    pub(crate) fn hide_underlay(&self, path: &str) {
+        let key = normalize_path(path);
+        let mut map = self.entries.write().expect("overlay lock poisoned");
+        let prefix = child_prefix(&key);
+        let holds_entries = map.contains_key(&key)
+            || map
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&prefix));
+        if !holds_entries {
+            map.insert(key, OverlayEntry::Deleted);
+        }
     }
 
     /// Move overlay state from `from` to `to`, including every overlay
@@ -616,7 +681,7 @@ fn proper_ancestors(key: &str) -> Vec<String> {
     out
 }
 
-/// When `key` is created below a deleted or opaque ancestor, recreate
+/// When `key` is created or moved below a deleted or opaque ancestor, recreate
 /// the hidden ancestors as opaque overlay directories so the new path is
 /// reachable while the old underlay subtree stays hidden.
 fn lift_recreated_ancestors(
@@ -641,6 +706,7 @@ fn lift_recreated_ancestors(
                 OverlayEntry::CreatedDir {
                     mode: 0o040755,
                     mtime: now_seconds(),
+                    mtime_nsec: 0,
                     origin: None,
                     opaque: false,
                 },
@@ -651,6 +717,7 @@ fn lift_recreated_ancestors(
                 OverlayEntry::CreatedDir {
                     mode: 0o040755,
                     mtime: now_seconds(),
+                    mtime_nsec: 0,
                     origin: None,
                     opaque: false,
                 },
@@ -676,6 +743,10 @@ fn rename_subtree_locked(
     if to.starts_with(&from_prefix) || from.starts_with(&to_prefix) {
         return Err("rename: source and destination overlap");
     }
+
+    // A deleted parent of the destination is recreated, as it is for a
+    // creation there: its tombstone would hide everything moved below it.
+    lift_recreated_ancestors(map, opaque, to);
 
     // Replace anything already staged at the destination.
     let was_deleted = matches!(map.get(to), Some(OverlayEntry::Deleted));
@@ -723,6 +794,7 @@ fn rename_subtree_locked(
                 content,
                 mode,
                 mtime,
+                mtime_nsec: 0,
                 origin: Some(old_key.clone()),
             },
             other => other,
@@ -998,6 +1070,7 @@ mod tests {
             content: vec![1, 2, 3].into(),
             mode: 0o100644,
             mtime: 42,
+            mtime_nsec: 0,
             origin: None,
         };
         assert_eq!(c.content(), Some(&[1u8, 2, 3][..]));
@@ -1009,6 +1082,7 @@ mod tests {
         let d = OverlayEntry::CreatedDir {
             mode: 0o040755,
             mtime: 7,
+            mtime_nsec: 0,
             origin: None,
             opaque: false,
         };
