@@ -232,8 +232,8 @@ fn a_rebuild_with_no_room_for_a_modified_file_is_an_error() {
         };
         let out = image.path().with_extension("rebuilt");
         let rebuilt = without_room_for_a_copy(|| rebuild_image(&mount.fs, &mount.overlay, &out));
-        assert!(rebuilt.is_err());
-        assert!(!out.exists(), "a failed rebuild left an image");
+        rebuilt.expect("a rebuild streams the staged file without copying it");
+        assert!(image_has_the_staged_file(&out), "the image lacks the staged file");
         assert_still_staged(&mount.overlay);
     });
 }
@@ -244,8 +244,8 @@ fn a_rebuild_with_no_room_for_its_copy_is_an_error() {
         let (mount, image) = mount_with_staged_file();
         let out = image.path().with_extension("rebuilt");
         let rebuilt = without_room_for_a_copy(|| rebuild_image(&mount.fs, &mount.overlay, &out));
-        assert!(rebuilt.is_err());
-        assert!(!out.exists(), "a failed rebuild left an image");
+        rebuilt.expect("a rebuild streams the staged file without copying it");
+        assert!(image_has_the_staged_file(&out), "the image lacks the staged file");
         assert_still_staged(&mount.overlay);
     });
 }

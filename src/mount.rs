@@ -30,7 +30,7 @@ use fs_erofs::Filesystem;
 use winfsp_fs_skeleton::device::{BlockSource, FileSource};
 use winfsp_fs_skeleton::partition;
 
-use crate::overlay::{normalize_path, Overlay, OverlayEntry, OverlayLookup};
+use crate::overlay::{normalize_path, FileContent, Overlay, OverlayEntry, OverlayLookup};
 use crate::read_whole::read_whole;
 use crate::replace_file::{check_replaceable, replace_file_with};
 
@@ -1209,11 +1209,12 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             OverlayLookup::Deleted => return Ok(None),
             OverlayLookup::Hit(OverlayEntry::Modified { content, mode, mtime }) => {
                 let (meta, xattrs) = staged_meta(fs, Some(path), false, (mtime, 0), dict)?;
-                return Ok(Some(Node::File {
+                let size = content.len() as u64;
+                return Ok(Some(Node::StreamedFile {
                     mode,
-                    data: content
-                        .try_to_vec()
-                        .map_err(|_| anyhow!("rebuild {path}: {NO_ROOM_FOR_COPY}"))?,
+                    content: Content::new(size, move || {
+                        Ok(StagedReader { content, offset: 0 })
+                    }),
                     meta,
                     xattrs,
                 }));
@@ -1226,11 +1227,12 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 origin,
             }) => {
                 let (meta, xattrs) = staged_meta(fs, origin.as_deref(), false, (mtime, mtime_nsec), dict)?;
-                return Ok(Some(Node::File {
+                let size = content.len() as u64;
+                return Ok(Some(Node::StreamedFile {
                     mode,
-                    data: content
-                        .try_to_vec()
-                        .map_err(|_| anyhow!("rebuild {path}: {NO_ROOM_FOR_COPY}"))?,
+                    content: Content::new(size, move || {
+                        Ok(StagedReader { content, offset: 0 })
+                    }),
                     meta,
                     xattrs,
                 }));
@@ -1443,6 +1445,23 @@ struct UnderlayReader<'a> {
     inode: fs_erofs::Inode,
     path: String,
     offset: u64,
+}
+
+/// Reads a staged file from its start, a buffer at a time. Its content is
+/// shared with the overlay, so opening it copies nothing (#117).
+struct StagedReader {
+    content: FileContent,
+    offset: usize,
+}
+
+impl std::io::Read for StagedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = &self.content[self.offset..];
+        let count = left.len().min(buf.len());
+        buf[..count].copy_from_slice(&left[..count]);
+        self.offset += count;
+        Ok(count)
+    }
 }
 
 impl std::io::Read for UnderlayReader<'_> {
