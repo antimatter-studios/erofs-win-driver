@@ -201,6 +201,8 @@ jobs:
       # The run below leaves `overlay-sidecar` off, and with it off every
       # sidecar fails, whatever its path (#62).
       - run: cargo test --locked --no-default-features --features overlay-sidecar --test dismount_failure
+      # What the sidecar says is gone (#120).
+      - run: cargo test --locked --no-default-features --features overlay-sidecar --test sidecar_hidden_files
       - run: cargo test --locked --no-default-features
       # The steps above lint nothing behind `overlay-sidecar`, and test one file
       # of it. These two test and lint all of it (#71).

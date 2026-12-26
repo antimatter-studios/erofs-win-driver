@@ -142,6 +142,15 @@ pub enum OverlayEntry {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         origin: Option<String>,
+        /// Whatever the underlay has beneath this path is gone: the
+        /// directory took a deleted one's place. [`Overlay::snapshot`] sets
+        /// it, for a reader that has only the entries; the overlay's own
+        /// record is `opaque_dirs`, and a lookup leaves this false.
+        #[cfg_attr(
+            feature = "overlay-sidecar",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        opaque: bool,
     },
 }
 
@@ -210,7 +219,8 @@ pub struct Overlay {
     /// Path → overlay state. Paths are stored normalised
     /// (leading `/`, no trailing `/`, `.`/`..` resolved).
     entries: RwLock<BTreeMap<String, OverlayEntry>>,
-    /// Directories recreated after a deletion (or created below one).
+    /// Directories recreated after a deletion (or created below one), and
+    /// directories renamed over a deleted path.
     /// Their old underlay subtree stays hidden, while overlay-created
     /// children beneath them remain visible.
     opaque_dirs: RwLock<BTreeSet<String>>,
@@ -398,6 +408,7 @@ impl Overlay {
                 mode,
                 mtime: now_seconds(),
                 origin,
+                opaque: false,
             },
         );
         if was_deleted || under_opaque || was_opaque {
@@ -541,9 +552,19 @@ impl Overlay {
     /// Take a snapshot of every overlay entry as `(path, entry)` pairs,
     /// sorted by path. Used by the dismount-sidecar policy to serialise
     /// overlay state and by the rebuild path to walk the merged tree.
+    /// A directory that hides the underlay's files is marked `opaque`.
     pub fn snapshot(&self) -> Vec<(String, OverlayEntry)> {
         let map = self.entries.read().expect("overlay lock poisoned");
-        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        let hidden = self.opaque_dirs.read().expect("overlay lock poisoned");
+        map.iter()
+            .map(|(path, entry)| {
+                let mut entry = entry.clone();
+                if let OverlayEntry::CreatedDir { opaque, .. } = &mut entry {
+                    *opaque = hidden.contains(path);
+                }
+                (path.clone(), entry)
+            })
+            .collect()
     }
 }
 
@@ -621,6 +642,7 @@ fn lift_recreated_ancestors(
                     mode: 0o040755,
                     mtime: now_seconds(),
                     origin: None,
+                    opaque: false,
                 },
             );
         } else if map.get(ancestor).is_none() {
@@ -630,6 +652,7 @@ fn lift_recreated_ancestors(
                     mode: 0o040755,
                     mtime: now_seconds(),
                     origin: None,
+                    opaque: false,
                 },
             );
         }
@@ -655,8 +678,13 @@ fn rename_subtree_locked(
     }
 
     // Replace anything already staged at the destination.
+    let was_deleted = matches!(map.get(to), Some(OverlayEntry::Deleted));
     map.retain(|k, _| k != to && !k.starts_with(&to_prefix));
     opaque.retain(|o| o != to && !o.starts_with(&to_prefix));
+    if was_deleted {
+        // The marker dropped here also hid what the underlay has beneath it.
+        opaque.insert(to.to_string());
+    }
 
     let moved_opaque: Vec<String> = opaque
         .iter()
@@ -982,6 +1010,7 @@ mod tests {
             mode: 0o040755,
             mtime: 7,
             origin: None,
+            opaque: false,
         };
         assert!(d.is_dir());
         assert_eq!(d.content(), None);
