@@ -30,6 +30,18 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8], image: Option<&ImageFile>)
     )
 }
 
+/// Fail if [`replace_file`] could not replace `path` as things are now.
+///
+/// It takes the same steps, up to the first byte: what is at `path` is left
+/// as it was, and the new file made beside it is removed again.
+pub(crate) fn check_replaceable(path: &Path) -> io::Result<()> {
+    let (path, _held) = settle(path)?;
+    replaced_permissions(&path)?;
+    let (temporary, file) = create_beside(&path)?;
+    drop(file);
+    fs::remove_file(temporary)
+}
+
 /// `path` with the links in its directory resolved once, so that changing one
 /// of them no longer changes which directory it names, and a hold on that
 /// directory.
@@ -71,29 +83,33 @@ fn hold(_directory: &Path) -> Option<File> {
     None
 }
 
+/// The permissions the new file takes over from the file at `path`, if there
+/// is one. An error if what is there must not be replaced.
+fn replaced_permissions(path: &Path) -> io::Result<Option<fs::Permissions>> {
+    // The path itself, not what a link there points to.
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(found) if found.is_symlink() => Ok(None),
+        Ok(found) if found.is_file() => {
+            // A rename needs no permission on the file it replaces. Opening
+            // it, without truncating it, keeps a write-protected file safe.
+            OpenOptions::new().write(true).open(path)?;
+            Ok(Some(found.permissions()))
+        }
+        Ok(_) => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "it is not a regular file",
+        )),
+    }
+}
+
 fn replace_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
     may_replace: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    // The path itself, not what a link there points to.
-    let permissions = match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-        Ok(found) if found.is_symlink() => None,
-        Ok(found) if found.is_file() => {
-            // A rename needs no permission on the file it replaces. Opening
-            // it, without truncating it, keeps a write-protected file safe.
-            OpenOptions::new().write(true).open(path)?;
-            Some(found.permissions())
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "it is not a regular file",
-            ))
-        }
-    };
+    let permissions = replaced_permissions(path)?;
     let (temporary, mut file) = create_beside(path)?;
     let written = write(&mut file)
         .and_then(|()| permissions.map_or(Ok(()), |p| file.set_permissions(p)))

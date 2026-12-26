@@ -303,10 +303,10 @@ jobs:
             --no-ship 2>&1 | tee tmp/logs/matrix.log
 
       - name: every scenario with a recipe executed
-        # Every one of test-matrix.json's 9 scenarios has a recipe. A run
-        # that executed fewer than 9 cannot pass, whatever its status.
+        # Every one of test-matrix.json's 10 scenarios has a recipe. A run
+        # that executed fewer than 10 cannot pass, whatever its status.
         shell: bash
-        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 9
+        run: bash scripts/matrix-floor.sh tmp/logs/matrix.log 10
 
       - name: ext4-win-driver goes back beside it, before it is uninstalled
         if: inputs.installer != ''

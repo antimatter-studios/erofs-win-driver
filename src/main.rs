@@ -210,6 +210,7 @@ fn cmd_mount(
         // surfaces it in `--help`).
         mount::DismountPolicy::Discard
     };
+    policy.check_output()?;
     let write_mode = if ro {
         mount::WriteMode::ReadOnly
     } else {

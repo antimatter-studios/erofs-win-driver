@@ -29,7 +29,7 @@ use winfsp_fs_skeleton::device::{BlockSource, FileSource};
 use winfsp_fs_skeleton::partition;
 
 use crate::overlay::{normalize_path, Overlay, OverlayEntry, OverlayLookup};
-use crate::replace_file::replace_file;
+use crate::replace_file::{check_replaceable, replace_file};
 
 /// A `BlockRead` shim that:
 ///   - Forwards every read into a `FileSource` (sector-aligned raw-disk
@@ -94,6 +94,28 @@ pub enum DismountPolicy {
     /// image is left untouched and the new one carries every Created /
     /// Modified / non-Deleted entry.
     Rebuild(PathBuf),
+}
+
+impl DismountPolicy {
+    /// Fail if the policy's output path cannot be written. Called before
+    /// the mount: at dismount the overlay holds the user's changes, and
+    /// there is nowhere else to put them.
+    ///
+    /// It asks for what the dismount will need: a file already at the path is
+    /// opened and not truncated, and one created beside it is removed again.
+    pub fn check_output(&self) -> Result<()> {
+        let (option, path) = match self {
+            DismountPolicy::Discard => return Ok(()),
+            DismountPolicy::Sidecar(path) => ("--scratch-sidecar", path),
+            DismountPolicy::Rebuild(path) => ("--scratch-rebuild", path),
+        };
+        check_replaceable(path).with_context(|| {
+            format!(
+                "{option} cannot write {}; nothing was mounted",
+                path.display()
+            )
+        })
+    }
 }
 
 /// Per-mount writability flag. `Writable` is the new default — writes
@@ -944,6 +966,46 @@ fn run_impl(mount: Mount, mount_point: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Dismount-policy implementations.
 // ---------------------------------------------------------------------------
+
+/// What is left to do once the volume is unmounted. The WinFsp host takes
+/// the `Mount` and may drop it when it stops, so this holds its own handle
+/// on the overlay, and what a rebuild needs to open the image again.
+///
+/// Outside the WinFsp adapter so that a test on any host can run it.
+pub struct AtDismount {
+    image: PathBuf,
+    partition: Option<usize>,
+    overlay: Arc<Overlay>,
+    policy: DismountPolicy,
+}
+
+impl AtDismount {
+    pub fn of(mount: &Mount) -> Self {
+        Self {
+            image: mount.image.clone(),
+            partition: mount.partition,
+            overlay: mount.overlay.clone(),
+            policy: mount.dismount_policy.clone(),
+        }
+    }
+
+    /// Apply the dismount policy. Its result is the mount's result.
+    pub fn apply(self) -> Result<()> {
+        match &self.policy {
+            DismountPolicy::Discard => {
+                self.overlay.clear();
+                Ok(())
+            }
+            DismountPolicy::Sidecar(path) => write_sidecar(&self.overlay, path)
+                .context("--scratch-sidecar failed, and the changes are lost"),
+            // Re-open the underlay at the same partition slice for the
+            // rebuild walk.
+            DismountPolicy::Rebuild(path) => Mount::reopen_for_rebuild(&self.image, self.partition)
+                .and_then(|reopened| rebuild_image(&reopened.fs, &self.overlay, path))
+                .context("--scratch-rebuild failed, and the changes are lost"),
+        }
+    }
+}
 
 /// Serialise the overlay's snapshot to a JSON sidecar at `path`.
 /// `overlay-sidecar` feature gate: emits a hard error if the feature is
@@ -2481,20 +2543,8 @@ mod winfsp_adapter {
         let _init = winfsp::winfsp_init().context("WinFsp not installed?")?;
 
         let read_only = mount.write_mode == WriteMode::ReadOnly;
-        // Clone the bits we need post-host-shutdown for the dismount
-        // policy — the host takes ownership of `mount` via the
-        // `ErofsContext`, so we must capture references first. Both
-        // `Filesystem` and `Overlay` are wrapped in `Arc` (or behind
-        // one in `Mount`'s case), so cloning is cheap.
-        let dismount_overlay = mount.overlay.clone();
-        let dismount_policy = mount.dismount_policy.clone();
-        // The Filesystem is owned by Mount and isn't `Clone`. For the
-        // Rebuild policy we need a handle to it after the host stops.
-        // We achieve that by *opening it again* from the same image —
-        // it's an idempotent read-only open, and the per-mount handle
-        // inside `mount` may be dropped by the host on shutdown.
-        let dismount_image = mount.image.clone();
-        let dismount_partition = mount.partition;
+        // Taken now, because the host takes ownership of `mount`.
+        let at_dismount = super::AtDismount::of(&mount);
 
         let ctx = ErofsContext::new(mount)?;
         let block_size = ctx.fs().superblock().block_size();
@@ -2556,36 +2606,7 @@ mod winfsp_adapter {
         host.stop();
         host.unmount();
 
-        // Apply the configured dismount policy. Failures are surfaced
-        // to stderr but don't propagate further — the host has already
-        // torn down and the user has Ctrl-Ced; we want to maximise the
-        // chance of getting a clear diagnostic out.
-        match &dismount_policy {
-            super::DismountPolicy::Discard => {
-                dismount_overlay.clear();
-            }
-            super::DismountPolicy::Sidecar(path) => {
-                if let Err(e) = super::write_sidecar(&dismount_overlay, path) {
-                    eprintln!("warning: --scratch-sidecar failed: {e:#}");
-                }
-            }
-            super::DismountPolicy::Rebuild(path) => {
-                // Re-open the underlay at the same partition slice for
-                // the rebuild walk.
-                match super::Mount::reopen_for_rebuild(&dismount_image, dismount_partition) {
-                    Ok(reopened) => {
-                        if let Err(e) = super::rebuild_image(&reopened.fs, &dismount_overlay, path)
-                        {
-                            eprintln!("warning: --scratch-rebuild failed: {e:#}");
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("warning: --scratch-rebuild reopen failed: {e:#}");
-                    }
-                }
-            }
-        }
-        Ok(())
+        at_dismount.apply()
     }
 }
 

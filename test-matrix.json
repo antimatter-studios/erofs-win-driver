@@ -167,6 +167,26 @@
         }
       ]
     },
+    "dismount-failure-exit-code": {
+      "status": "pending",
+      "image": "erofs-basic.img",
+      "_attempts": [],
+      "_notes": "A --scratch-sidecar or --scratch-rebuild that fails at dismount loses the staged changes, so erofs mount must exit 1. The output directory, or the image, is taken away while the volume is mounted, then Ctrl-C unmounts it. Two dismounts that succeed must exit 0.",
+      "recipe": [
+        {
+          "op": "build-erofs-image"
+        },
+        {
+          "op": "ship-to-vm",
+          "src": "{image_dir}/{run_id}/erofs-basic.img",
+          "dest": "{vm.workdir}/erofs-basic.img"
+        },
+        {
+          "op": "erofs-failed-dismount",
+          "drive": "T"
+        }
+      ]
+    },
     "mount-volume-serial": {
       "status": "pending",
       "image": "erofs-basic.img",
