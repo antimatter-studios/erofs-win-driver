@@ -80,7 +80,7 @@ fn dir(entries: BTreeMap<String, Node>) -> Node {
     }
 }
 
-fn file(data: &[u8]) -> Node {
+fn file(data: &[u8]) -> Node<'_> {
     Node::File {
         mode: DEFAULT_FILE_MODE,
         data: data.to_vec(),
