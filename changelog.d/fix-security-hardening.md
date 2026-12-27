@@ -13,4 +13,5 @@
 - **Mounted paths report a security descriptor that limits writes.**
   `get_security_by_name` now returns a self-relative DACL granting full
   control to SYSTEM and Administrators and read/execute to Everyone, instead
-  of size 0 and Windows' default writable-by-all descriptor.
+  of size 0 and Windows' default writable-by-all descriptor. The descriptor
+  names Administrators as owner.

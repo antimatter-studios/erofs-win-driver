@@ -1595,10 +1595,11 @@ pub struct PathSecurity {
 }
 
 /// The fixed self-relative security descriptor reported for every mounted
-/// path: SYSTEM and Administrators have full control, while Everyone can read
-/// and traverse but not modify. The auto-mount service launches mounts as
-/// SYSTEM, so the descriptor must not let every local user write to them.
-pub const MOUNT_SECURITY_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;WD)";
+/// path: ADMINISTRATORS owns it, SYSTEM and Administrators have full control,
+/// and Everyone can read and traverse but not modify. The auto-mount service
+/// launches mounts as SYSTEM, so the descriptor must not let every local user
+/// write to them.
+pub const MOUNT_SECURITY_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;WD)";
 
 /// Copy `descriptor` into `out` when it fits, returning its length (the size
 /// WinFsp must allocate). A too-small buffer is left untouched.
@@ -1809,7 +1810,7 @@ mod winfsp_adapter {
 
     use super::{
         allocation_size_for, write_security_descriptor, Mount, OverlayEntry, OverlayLookup,
-        WriteMode, MOUNT_SECURITY_SDDL,
+        WriteMode,
     };
 
     /// IO_REPARSE_TAG_SYMLINK — Microsoft public symlink tag. We surface
