@@ -238,7 +238,9 @@ fn a_relative_symlink_with_slashes_becomes_backslashes() {
 #[test]
 fn an_absolute_symlink_is_reported_with_the_nt_prefix() {
     let (_tf, m) = mount();
-    let sec = m.security_by_name_path("/abs-link").expect("security by name");
+    let sec = m
+        .security_by_name_path("/abs-link")
+        .expect("security by name");
     assert!(sec.reparse, "symlink is a reparse point");
     let mut buf = [0u8; 512];
     let written = m
@@ -246,7 +248,10 @@ fn an_absolute_symlink_is_reported_with_the_nt_prefix() {
         .expect("reparse point") as usize;
     let r = parse_symlink(&buf, written);
     assert_eq!(r.tag, reparse::IO_REPARSE_TAG_SYMLINK);
-    assert_eq!(r.flags, 0, "an absolute target clears SYMLINK_FLAG_RELATIVE");
+    assert_eq!(
+        r.flags, 0,
+        "an absolute target clears SYMLINK_FLAG_RELATIVE"
+    );
     assert_eq!(r.substitute, r"\??\target.txt");
     assert_eq!(r.print, r"\target.txt");
 }

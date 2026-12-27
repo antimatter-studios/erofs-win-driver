@@ -348,7 +348,6 @@ fn dismount_rebuild_round_trip_preserves_unchanged_files() {
     assert_eq!(buf, b"inner\n".to_vec());
 }
 
-
 fn build_rename_image() -> Vec<u8> {
     fn file(data: &[u8]) -> Node<'static> {
         Node::File {
@@ -390,8 +389,8 @@ fn merged_names(m: &Mount, dir: &str) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
     if let Ok(inode) = m.fs.lookup_path(dir) {
         if inode.is_dir() {
-            for (name, _) in underlay_children(&m.fs, &m.overlay, &inode, dir)
-                .expect("list underlay children")
+            for (name, _) in
+                underlay_children(&m.fs, &m.overlay, &inode, dir).expect("list underlay children")
             {
                 names.insert(name);
             }
@@ -416,11 +415,8 @@ fn rename_directory_moves_underlay_and_overlay_children() {
     m.overlay
         .create_file("/dir/created.txt", b"created\n".to_vec(), 0o100644);
     m.overlay.create_dir("/dir/overlay_sub", 0o040755);
-    m.overlay.create_file(
-        "/dir/overlay_sub/leaf.txt",
-        b"leaf\n".to_vec(),
-        0o100644,
-    );
+    m.overlay
+        .create_file("/dir/overlay_sub/leaf.txt", b"leaf\n".to_vec(), 0o100644);
 
     let before = merged_names(&m, "/dir");
     assert_eq!(
@@ -434,19 +430,23 @@ fn rename_directory_moves_underlay_and_overlay_children() {
     assert_eq!(merged_names(&m, "/newname"), before);
     assert!(merged_names(&m, "/dir").is_empty());
     assert_eq!(
-        m.read_path("/newname/inner.txt").expect("read moved underlay child"),
+        m.read_path("/newname/inner.txt")
+            .expect("read moved underlay child"),
         b"inner\n"
     );
     assert_eq!(
-        m.read_path("/newname/nested/deep.txt").expect("read moved nested child"),
+        m.read_path("/newname/nested/deep.txt")
+            .expect("read moved nested child"),
         b"deep\n"
     );
     assert_eq!(
-        m.read_path("/newname/created.txt").expect("read moved overlay child"),
+        m.read_path("/newname/created.txt")
+            .expect("read moved overlay child"),
         b"created\n"
     );
     assert_eq!(
-        m.read_path("/newname/overlay_sub/leaf.txt").expect("read moved overlay nested child"),
+        m.read_path("/newname/overlay_sub/leaf.txt")
+            .expect("read moved overlay nested child"),
         b"leaf\n"
     );
     assert_eq!(m.read_path("/dir/inner.txt").unwrap_err(), "not found");
@@ -479,7 +479,8 @@ fn rename_directory_replaces_existing_destination_and_rebuilds_moved_subtree() {
         .expect_err("existing destination must fail without replace_if_exists");
     assert!(err.contains("exists"), "unexpected error: {err}");
     assert_eq!(
-        m.read_path("/dir/inner.txt").expect("source survives collision"),
+        m.read_path("/dir/inner.txt")
+            .expect("source survives collision"),
         b"inner\n"
     );
     assert_eq!(
@@ -495,11 +496,13 @@ fn rename_directory_replaces_existing_destination_and_rebuilds_moved_subtree() {
         b"inner\n"
     );
     assert_eq!(
-        m.read_path("/dst/nested/deep.txt").expect("moved nested child"),
+        m.read_path("/dst/nested/deep.txt")
+            .expect("moved nested child"),
         b"deep\n"
     );
     assert_eq!(
-        m.read_path("/dst/created.txt").expect("moved overlay child"),
+        m.read_path("/dst/created.txt")
+            .expect("moved overlay child"),
         b"created\n"
     );
     assert_eq!(m.read_path("/dst/old.txt").unwrap_err(), "not found");

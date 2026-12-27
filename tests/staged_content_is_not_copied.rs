@@ -35,7 +35,9 @@ thread_local! {
 /// Record a request, and say whether it is granted.
 fn granted(size: usize) -> bool {
     let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(size)));
-    REFUSE_FROM.try_with(|from| size < from.get()).unwrap_or(true)
+    REFUSE_FROM
+        .try_with(|from| size < from.get())
+        .unwrap_or(true)
 }
 
 unsafe impl GlobalAlloc for Watching {
@@ -155,7 +157,10 @@ fn a_lookup_does_not_copy_the_content() {
             panic!("{path} is not staged");
         };
         assert_eq!(entry.content().map(<[u8]>::len), Some(STAGED));
-        assert!(largest < MODEST, "looking up {path} asked for {largest} bytes");
+        assert!(
+            largest < MODEST,
+            "looking up {path} asked for {largest} bytes"
+        );
     }
 }
 
@@ -223,19 +228,24 @@ fn a_resize_with_no_room_for_its_copy_is_an_error() {
 /// from the image.
 #[test]
 fn a_rebuild_with_no_room_for_a_modified_file_is_an_error() {
-    in_a_child("a_rebuild_with_no_room_for_a_modified_file_is_an_error", || {
-        let (mount, image) = mount_with_staged_file();
-        mount.overlay.clear();
-        mount.overlay.write_file(PATH, vec![7; STAGED], MODE);
-        let OverlayLookup::Hit(OverlayEntry::Modified { .. }) = mount.overlay.lookup(PATH) else {
-            panic!("the staged file is not a modified one");
-        };
-        let out = image.path().with_extension("rebuilt");
-        let rebuilt = without_room_for_a_copy(|| rebuild_image(&mount.fs, &mount.overlay, &out));
-        assert!(rebuilt.is_err());
-        assert!(!out.exists(), "a failed rebuild left an image");
-        assert_still_staged(&mount.overlay);
-    });
+    in_a_child(
+        "a_rebuild_with_no_room_for_a_modified_file_is_an_error",
+        || {
+            let (mount, image) = mount_with_staged_file();
+            mount.overlay.clear();
+            mount.overlay.write_file(PATH, vec![7; STAGED], MODE);
+            let OverlayLookup::Hit(OverlayEntry::Modified { .. }) = mount.overlay.lookup(PATH)
+            else {
+                panic!("the staged file is not a modified one");
+            };
+            let out = image.path().with_extension("rebuilt");
+            let rebuilt =
+                without_room_for_a_copy(|| rebuild_image(&mount.fs, &mount.overlay, &out));
+            assert!(rebuilt.is_err());
+            assert!(!out.exists(), "a failed rebuild left an image");
+            assert_still_staged(&mount.overlay);
+        },
+    );
 }
 
 #[test]

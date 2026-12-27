@@ -94,7 +94,8 @@ fn a_rebuild_rejects_a_non_utf8_directory_entry_name() {
         .expect("look up the UTF-8 sibling");
     let mut buf = vec![0u8; sibling.size as usize];
     if !buf.is_empty() {
-        fs.read_file(&sibling, 0, &mut buf).expect("read the UTF-8 sibling");
+        fs.read_file(&sibling, 0, &mut buf)
+            .expect("read the UTF-8 sibling");
     }
     assert_eq!(buf, b"sibling\n");
 

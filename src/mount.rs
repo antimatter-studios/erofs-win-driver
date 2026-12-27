@@ -297,8 +297,14 @@ impl Mount {
                 p.start_lba
             )
         };
-        let base = p.start_lba.checked_mul(p.sector_size).ok_or_else(overflows)?;
-        let len = p.num_sectors.checked_mul(p.sector_size).ok_or_else(overflows)?;
+        let base = p
+            .start_lba
+            .checked_mul(p.sector_size)
+            .ok_or_else(overflows)?;
+        let len = p
+            .num_sectors
+            .checked_mul(p.sector_size)
+            .ok_or_else(overflows)?;
         let end = base.checked_add(len).ok_or_else(overflows)?;
         if end > src.size() {
             bail!(
@@ -388,8 +394,8 @@ impl Mount {
             }
             OverlayLookup::Miss => match self.fs.lookup_path(unix_path) {
                 Ok(inode) if inode.is_regular_file() => {
-                    let existing = read_whole(&self.fs, &inode)
-                        .map_err(|_| "underlay read error")?;
+                    let existing =
+                        read_whole(&self.fs, &inode).map_err(|_| "underlay read error")?;
                     (existing, inode.mode)
                 }
                 Ok(_) => return Err("write on non-regular underlay entry"),
@@ -430,8 +436,8 @@ impl Mount {
             }
             OverlayLookup::Miss => match self.fs.lookup_path(unix_path) {
                 Ok(inode) if inode.is_regular_file() => {
-                    let existing = read_whole(&self.fs, &inode)
-                        .map_err(|_| "underlay read error")?;
+                    let existing =
+                        read_whole(&self.fs, &inode).map_err(|_| "underlay read error")?;
                     (existing, inode.mode)
                 }
                 Ok(_) => return Err("set_size on non-regular underlay entry"),
@@ -603,12 +609,16 @@ impl Mount {
                 return Err("rename: source not found");
             }
             OverlayLookup::Miss => match self.fs.lookup_path(&from_key) {
-                Ok(inode) if inode.is_dir() => {
-                    (Vec::new().into(), inode.mode, inode_mtime(&inode), true, None)
-                }
+                Ok(inode) if inode.is_dir() => (
+                    Vec::new().into(),
+                    inode.mode,
+                    inode_mtime(&inode),
+                    true,
+                    None,
+                ),
                 Ok(inode) if inode.is_regular_file() => {
-                    let buf = read_whole(&self.fs, &inode)
-                        .map_err(|_| "rename: underlay read error")?;
+                    let buf =
+                        read_whole(&self.fs, &inode).map_err(|_| "rename: underlay read error")?;
                     (
                         buf.into(),
                         inode.mode,
@@ -643,7 +653,8 @@ impl Mount {
                 // root, not the underlay children beneath it.
                 tombstone_underlay_prefix(&self.fs, &self.overlay, &to_key)?;
             }
-            self.overlay.stage_file(&to_key, content, mode, mtime, origin);
+            self.overlay
+                .stage_file(&to_key, content, mode, mtime, origin);
             self.overlay.delete(&from_key);
             return Ok(());
         }
@@ -728,10 +739,7 @@ impl Mount {
     ///
     /// `Err(status)` is the raw NTSTATUS for the callback; a
     /// tombstoned or absent path is `STATUS_OBJECT_NAME_NOT_FOUND`.
-    pub fn security_by_name_path(
-        &self,
-        unix_path: &str,
-    ) -> std::result::Result<PathSecurity, i32> {
+    pub fn security_by_name_path(&self, unix_path: &str) -> std::result::Result<PathSecurity, i32> {
         const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
         const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
         const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -807,8 +815,7 @@ impl Mount {
             .fs
             .read_symlink_target(&inode)
             .map_err(|e| ntstatus_for(&e))?;
-        let target =
-            std::str::from_utf8(&raw).map_err(|_| ntstatus::FILE_CORRUPT_ERROR)?;
+        let target = std::str::from_utf8(&raw).map_err(|_| ntstatus::FILE_CORRUPT_ERROR)?;
         reparse::encode_symlink(target, out)
     }
 
@@ -1108,12 +1115,16 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             }
             if spec.is_none() {
                 spec = match full.as_slice() {
-                    b"system.posix_acl_access" => {
-                        Some(XattrSpec::new(ns::POSIX_ACL_ACCESS, Vec::new(), value.clone()))
-                    }
-                    b"system.posix_acl_default" => {
-                        Some(XattrSpec::new(ns::POSIX_ACL_DEFAULT, Vec::new(), value.clone()))
-                    }
+                    b"system.posix_acl_access" => Some(XattrSpec::new(
+                        ns::POSIX_ACL_ACCESS,
+                        Vec::new(),
+                        value.clone(),
+                    )),
+                    b"system.posix_acl_default" => Some(XattrSpec::new(
+                        ns::POSIX_ACL_DEFAULT,
+                        Vec::new(),
+                        value.clone(),
+                    )),
                     _ => {
                         const PREFIXES: [(u8, &[u8]); 4] = [
                             (ns::USER, b"user."),
@@ -1122,9 +1133,8 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                             (ns::SECURITY, b"security."),
                         ];
                         PREFIXES.iter().find_map(|(index, prefix)| {
-                            full.strip_prefix(*prefix).map(|name| {
-                                XattrSpec::new(*index, name.to_vec(), value.clone())
-                            })
+                            full.strip_prefix(*prefix)
+                                .map(|name| XattrSpec::new(*index, name.to_vec(), value.clone()))
                         })
                     }
                 };
@@ -1207,7 +1217,11 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         // Overlay precedence at the path itself.
         match overlay.lookup(path) {
             OverlayLookup::Deleted => return Ok(None),
-            OverlayLookup::Hit(OverlayEntry::Modified { content, mode, mtime }) => {
+            OverlayLookup::Hit(OverlayEntry::Modified {
+                content,
+                mode,
+                mtime,
+            }) => {
                 let (meta, xattrs) = staged_meta(fs, Some(path), false, (mtime, 0), dict)?;
                 return Ok(Some(Node::File {
                     mode,
@@ -1225,7 +1239,8 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 mtime_nsec,
                 origin,
             }) => {
-                let (meta, xattrs) = staged_meta(fs, origin.as_deref(), false, (mtime, mtime_nsec), dict)?;
+                let (meta, xattrs) =
+                    staged_meta(fs, origin.as_deref(), false, (mtime, mtime_nsec), dict)?;
                 return Ok(Some(Node::File {
                     mode,
                     data: content
@@ -1242,7 +1257,8 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 origin,
                 ..
             }) => {
-                let (meta, xattrs) = staged_meta(fs, origin.as_deref(), true, (mtime, mtime_nsec), dict)?;
+                let (meta, xattrs) =
+                    staged_meta(fs, origin.as_deref(), true, (mtime, mtime_nsec), dict)?;
                 let mut entries: BTreeMap<String, Node> = BTreeMap::new();
                 for (leaf, _) in overlay.iter_dir(path) {
                     let child_path = if path == "/" {
@@ -1375,9 +1391,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             let meta = inode_meta(&inode);
             let xattrs = inode_xattrs(fs, &inode, path, dict)?;
             let Some((major, minor)) = inode.rdev() else {
-                return Err(anyhow!(
-                    "read underlay device at {path}: inode has no rdev"
-                ));
+                return Err(anyhow!("read underlay device at {path}: inode has no rdev"));
             };
             // Encode the decoded major/minor back into Linux's "new"
             // 32-bit dev_t that mkfs stores in `i_u.rdev`.
@@ -1532,7 +1546,9 @@ pub mod reparse {
             (true, win.clone(), win)
         };
         let with_nul = |s: &str| {
-            s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>()
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
         };
         (relative, with_nul(&substitute), with_nul(&print))
     }
@@ -1635,8 +1651,9 @@ pub fn underlay_children(
     dir_path: &str,
 ) -> fs_erofs::Result<Vec<(String, fs_erofs::Inode)>> {
     match overlay.lookup(dir_path) {
-        OverlayLookup::Deleted
-        | OverlayLookup::Hit(OverlayEntry::CreatedDir { .. }) => return Ok(Vec::new()),
+        OverlayLookup::Deleted | OverlayLookup::Hit(OverlayEntry::CreatedDir { .. }) => {
+            return Ok(Vec::new())
+        }
         _ => {}
     }
     let mut pairs = Vec::new();
@@ -1748,9 +1765,8 @@ mod winfsp_adapter {
     use widestring::U16CStr;
     use windows::Win32::Foundation::{
         STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST,
-        STATUS_MEDIA_WRITE_PROTECTED,
-        STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT, STATUS_OBJECT_NAME_COLLISION,
-        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+        STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT,
+        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -1960,8 +1976,7 @@ mod winfsp_adapter {
             file_name: &U16CStr,
             buffer: &mut [u8],
         ) -> FspResult<u64> {
-            let unix_path =
-                winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let unix_path = winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
             let written = self
                 .mount
                 .reparse_point_path(&unix_path, buffer)
@@ -2047,7 +2062,9 @@ mod winfsp_adapter {
             let sec = self
                 .mount
                 .security_by_name_path(&unix_path)
-                .map_err(|status| winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status)))?;
+                .map_err(|status| {
+                    winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
+                })?;
             Ok(FileSecurity {
                 reparse: sec.reparse,
                 sz_security_descriptor: 0,

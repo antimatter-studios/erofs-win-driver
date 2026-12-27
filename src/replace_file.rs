@@ -27,11 +27,9 @@ pub(crate) fn replace_file_with(
     image: Option<&ImageFile>,
 ) -> io::Result<()> {
     let (path, _held) = settle(path)?;
-    replace_with(
-        &path,
-        write,
-        || image.map_or(Ok(()), |image| image.refuse_to_replace(&path)),
-    )
+    replace_with(&path, write, || {
+        image.map_or(Ok(()), |image| image.refuse_to_replace(&path))
+    })
 }
 
 /// Fail if [`replace_file_with`] could not replace `path` as things are now.
