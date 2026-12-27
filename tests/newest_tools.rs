@@ -163,6 +163,9 @@ fn the_installer_checks_the_winfsp_it_bundles() {
         "Navimatics",
         "winfsp.record",
     ] {
-        assert!(build.contains(needed), "installer/build.ps1 has no {needed}");
+        assert!(
+            build.contains(needed),
+            "installer/build.ps1 has no {needed}"
+        );
     }
 }
