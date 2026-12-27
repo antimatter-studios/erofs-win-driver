@@ -44,7 +44,10 @@ fn image() -> Vec<u8> {
     sub.insert("rel".to_string(), symlink("../hello.bin", NESTED_LINK_MODE));
     let mut root = BTreeMap::new();
     root.insert("hello.txt".to_string(), file(b"hello erofs\n"));
-    root.insert("link".to_string(), symlink("target-marker.txt", ROOT_LINK_MODE));
+    root.insert(
+        "link".to_string(),
+        symlink("target-marker.txt", ROOT_LINK_MODE),
+    );
     root.insert(
         "sub".to_string(),
         Node::Dir {
@@ -136,10 +139,7 @@ fn a_no_change_rebuild_keeps_symlinks() {
             .expect("read the rebuilt /sub/rel target"),
         b"../hello.bin",
     );
-    assert_eq!(
-        rel.mode, NESTED_LINK_MODE,
-        "/sub/rel keeps its mode"
-    );
+    assert_eq!(rel.mode, NESTED_LINK_MODE, "/sub/rel keeps its mode");
 }
 
 /// A symlink target that is not UTF-8 fails the rebuild, naming the
@@ -182,10 +182,7 @@ fn a_rebuild_fails_when_a_symlink_target_cannot_be_read() {
     // the inode it is more than the 4096 bytes of one.
     let target = "t".repeat(4090);
     let mut root = BTreeMap::new();
-    root.insert(
-        "long-link".to_string(),
-        symlink(&target, ROOT_LINK_MODE),
-    );
+    root.insert("long-link".to_string(), symlink(&target, ROOT_LINK_MODE));
     let img = build_image(
         Node::Dir {
             mode: DEFAULT_DIR_MODE,
@@ -204,17 +201,17 @@ fn a_rebuild_fails_when_a_symlink_target_cannot_be_read() {
         bytes: img,
         fail: pos as u64..(pos + 1) as u64,
     });
-    let fs = Filesystem::open_with_cache(dev.clone() as Arc<dyn BlockRead>, 0)
-        .expect("open the image");
+    let fs =
+        Filesystem::open_with_cache(dev.clone() as Arc<dyn BlockRead>, 0).expect("open the image");
     // The symlink's inode is readable; only its target is not.
-    let link = fs
-        .lookup_path("/long-link")
-        .expect("look up /long-link");
+    let link = fs.lookup_path("/long-link").expect("look up /long-link");
     assert!(link.is_symlink());
     let out = tempfile::NamedTempFile::new().expect("out tempfile");
 
     let err = match rebuild_image(&fs, &Overlay::new(), out.path()) {
-        Ok(()) => panic!("a symlink whose target could not be read was dropped and the rebuild reported success"),
+        Ok(()) => panic!(
+            "a symlink whose target could not be read was dropped and the rebuild reported success"
+        ),
         Err(e) => format!("{e:#}"),
     };
     assert!(

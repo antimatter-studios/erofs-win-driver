@@ -163,7 +163,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - uses: actions/cache@v4
         with:
@@ -193,6 +193,9 @@ jobs:
       - name: the skeleton pin is on the skeleton's main or a tag
         run: bash scripts/check-skeleton-pin.sh
 
+      # Every Rust target in this crate, including tests/ and build.rs, not
+      # just src/. `--all` would also format the ../winfsp-rs sibling (#105).
+      - run: cargo fmt --check
       - run: cargo check --locked --no-default-features
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       # The run below leaves `overlay-sidecar` off, and so has no sidecar to

@@ -92,7 +92,10 @@ fn every_scenario_runs_on_an_image_the_reference_mkfs_built() {
     );
     let scenarios = matrix.matches("\"recipe\"").count();
     let builds = matrix.matches("\"op\": \"build-erofs-image\"").count();
-    assert!(scenarios > 0, "test-matrix.json has no scenarios with a recipe");
+    assert!(
+        scenarios > 0,
+        "test-matrix.json has no scenarios with a recipe"
+    );
     assert_eq!(
         builds, scenarios,
         "a scenario does not start by building its image"

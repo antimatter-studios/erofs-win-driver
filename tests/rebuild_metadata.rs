@@ -15,8 +15,8 @@ use erofs_win_driver::mount::rebuild_image;
 use erofs_win_driver::overlay::{Overlay, OverlayLookup};
 use fs_core::BlockRead;
 use fs_erofs::mkfs::{
-    build_image_with, encode_posix_acl, BuildOptions, Node, NodeMeta, XattrSpec,
-    DEFAULT_DIR_MODE, DEFAULT_FILE_MODE,
+    build_image_with, encode_posix_acl, BuildOptions, Node, NodeMeta, XattrSpec, DEFAULT_DIR_MODE,
+    DEFAULT_FILE_MODE,
 };
 use fs_erofs::xattr::{ns, XattrLongPrefix, EROFS_XATTR_LONG_PREFIX};
 use fs_erofs::Filesystem;
@@ -72,18 +72,14 @@ fn xattrs_map(fs: &Filesystem, path: &str) -> BTreeMap<Vec<u8>, Vec<u8>> {
 
 const SELINUX: &[u8] = b"system_u:object_r:vendor_file:s0";
 
-fn xattrs(
-    entries: &[(&str, u8, &[u8], &[u8])],
-) -> Vec<XattrSpec> {
+fn xattrs(entries: &[(&str, u8, &[u8], &[u8])]) -> Vec<XattrSpec> {
     entries
         .iter()
         .map(|(_, index, name, value)| XattrSpec::new(*index, *name, *value))
         .collect()
 }
 
-fn expected_xattrs(
-    entries: &[(&str, u8, &[u8], &[u8])],
-) -> BTreeMap<Vec<u8>, Vec<u8>> {
+fn expected_xattrs(entries: &[(&str, u8, &[u8], &[u8])]) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let mut map = BTreeMap::new();
     for (full, _, _, value) in entries {
         map.insert(full.as_bytes().to_vec(), value.to_vec());
@@ -100,8 +96,18 @@ fn metadata_image() -> Vec<u8> {
         ..BuildOptions::default()
     };
 
-    let selinux = ("security.selinux", ns::SECURITY, b"selinux".as_slice(), SELINUX);
-    let custom = ("user.dataitem.thing", EROFS_XATTR_LONG_PREFIX, b".thing".as_slice(), b"custom-value".as_slice());
+    let selinux = (
+        "security.selinux",
+        ns::SECURITY,
+        b"selinux".as_slice(),
+        SELINUX,
+    );
+    let custom = (
+        "user.dataitem.thing",
+        EROFS_XATTR_LONG_PREFIX,
+        b".thing".as_slice(),
+        b"custom-value".as_slice(),
+    );
     let acl_file = encode_posix_acl(&[(0x01, 6, 0), (0x04, 4, 0), (0x20, 4, 0)]);
     let acl_dir = encode_posix_acl(&[(0x01, 7, 0), (0x04, 5, 0), (0x20, 0, 0)]);
     let acl_link = encode_posix_acl(&[(0x01, 6, 0), (0x04, 7, 0), (0x20, 5, 0)]);
@@ -109,23 +115,43 @@ fn metadata_image() -> Vec<u8> {
     let root_xattrs = xattrs(&[
         selinux,
         custom,
-        ("system.posix_acl_access", ns::POSIX_ACL_ACCESS, b"", acl_dir.as_slice()),
+        (
+            "system.posix_acl_access",
+            ns::POSIX_ACL_ACCESS,
+            b"",
+            acl_dir.as_slice(),
+        ),
     ]);
     let file_xattrs = xattrs(&[
         ("user.inline", ns::USER, b"inline", b"inline-value"),
         custom,
         selinux,
-        ("system.posix_acl_access", ns::POSIX_ACL_ACCESS, b"", acl_file.as_slice()),
+        (
+            "system.posix_acl_access",
+            ns::POSIX_ACL_ACCESS,
+            b"",
+            acl_file.as_slice(),
+        ),
     ]);
     let dir_xattrs = xattrs(&[
         selinux,
         custom,
-        ("system.posix_acl_default", ns::POSIX_ACL_DEFAULT, b"", acl_dir.as_slice()),
+        (
+            "system.posix_acl_default",
+            ns::POSIX_ACL_DEFAULT,
+            b"",
+            acl_dir.as_slice(),
+        ),
     ]);
     let link_xattrs = xattrs(&[
         selinux,
         ("user.link", ns::USER, b"link", b"link-value"),
-        ("system.posix_acl_access", ns::POSIX_ACL_ACCESS, b"", acl_link.as_slice()),
+        (
+            "system.posix_acl_access",
+            ns::POSIX_ACL_ACCESS,
+            b"",
+            acl_link.as_slice(),
+        ),
     ]);
 
     let mut dir_entries = BTreeMap::new();
@@ -205,10 +231,22 @@ type ExpectedNode = (Expected, BTreeMap<Vec<u8>, Vec<u8>>);
 
 fn expected_nodes(acl_dir: &[u8], acl_file: &[u8], acl_link: &[u8]) -> Vec<ExpectedNode> {
     let selinux = ("security.selinux", 0, b"".as_slice(), SELINUX);
-    let custom = ("user.dataitem.thing", 0, b"".as_slice(), b"custom-value".as_slice());
+    let custom = (
+        "user.dataitem.thing",
+        0,
+        b"".as_slice(),
+        b"custom-value".as_slice(),
+    );
     vec![
         (
-            Expected { path: "/", mode: 0o040750, uid: 1000, gid: 100, mtime: 1_700_000_001, nsec: 123_456_789 },
+            Expected {
+                path: "/",
+                mode: 0o040750,
+                uid: 1000,
+                gid: 100,
+                mtime: 1_700_000_001,
+                nsec: 123_456_789,
+            },
             expected_xattrs(&[
                 selinux,
                 custom,
@@ -216,7 +254,14 @@ fn expected_nodes(acl_dir: &[u8], acl_file: &[u8], acl_link: &[u8]) -> Vec<Expec
             ]),
         ),
         (
-            Expected { path: "/file.bin", mode: 0o100640, uid: 1001, gid: 101, mtime: 1_700_000_002, nsec: 234_567_891 },
+            Expected {
+                path: "/file.bin",
+                mode: 0o100640,
+                uid: 1001,
+                gid: 101,
+                mtime: 1_700_000_002,
+                nsec: 234_567_891,
+            },
             expected_xattrs(&[
                 ("user.inline", 0, b"", b"inline-value"),
                 custom,
@@ -225,7 +270,14 @@ fn expected_nodes(acl_dir: &[u8], acl_file: &[u8], acl_link: &[u8]) -> Vec<Expec
             ]),
         ),
         (
-            Expected { path: "/dir", mode: 0o040710, uid: 1002, gid: 102, mtime: 1_700_000_003, nsec: 345_678_912 },
+            Expected {
+                path: "/dir",
+                mode: 0o040710,
+                uid: 1002,
+                gid: 102,
+                mtime: 1_700_000_003,
+                nsec: 345_678_912,
+            },
             expected_xattrs(&[
                 selinux,
                 custom,
@@ -233,7 +285,14 @@ fn expected_nodes(acl_dir: &[u8], acl_file: &[u8], acl_link: &[u8]) -> Vec<Expec
             ]),
         ),
         (
-            Expected { path: "/dir/link", mode: 0o120755, uid: 1003, gid: 103, mtime: 1_700_000_004, nsec: 456_789_123 },
+            Expected {
+                path: "/dir/link",
+                mode: 0o120755,
+                uid: 1003,
+                gid: 103,
+                mtime: 1_700_000_004,
+                nsec: 456_789_123,
+            },
             expected_xattrs(&[
                 selinux,
                 ("user.link", 0, b"", b"link-value"),
@@ -262,10 +321,18 @@ fn a_no_change_rebuild_keeps_underlay_metadata() {
         let inode = rebuilt
             .lookup_path(expected.path)
             .unwrap_or_else(|e| panic!("rebuilt image is missing {}: {e}", expected.path));
-        assert_eq!(inode.mode, expected.mode, "{} keeps its mode", expected.path);
+        assert_eq!(
+            inode.mode, expected.mode,
+            "{} keeps its mode",
+            expected.path
+        );
         assert_eq!(inode.uid, expected.uid, "{} keeps its uid", expected.path);
         assert_eq!(inode.gid, expected.gid, "{} keeps its gid", expected.path);
-        assert_eq!(inode.mtime, expected.mtime, "{} keeps its mtime", expected.path);
+        assert_eq!(
+            inode.mtime, expected.mtime,
+            "{} keeps its mtime",
+            expected.path
+        );
         assert_eq!(
             inode.mtime_nsec, expected.nsec,
             "{} keeps its mtime_nsec",
@@ -359,11 +426,15 @@ fn a_rebuild_keeps_overlay_entry_mode_and_mtime() {
 
     let created_inode = rebuilt.lookup_path("/created.txt").expect("created");
     let mut buf = vec![0u8; created_inode.size as usize];
-    rebuilt.read_file(&created_inode, 0, &mut buf).expect("read created");
+    rebuilt
+        .read_file(&created_inode, 0, &mut buf)
+        .expect("read created");
     assert_eq!(buf, b"created\n");
     let modified_inode = rebuilt.lookup_path("/existing.txt").expect("modified");
     let mut buf = vec![0u8; modified_inode.size as usize];
-    rebuilt.read_file(&modified_inode, 0, &mut buf).expect("read modified");
+    rebuilt
+        .read_file(&modified_inode, 0, &mut buf)
+        .expect("read modified");
     assert_eq!(buf, b"modified\n");
 }
 
