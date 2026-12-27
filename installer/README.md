@@ -97,6 +97,9 @@ already running a newer WinFsp don't get downgraded.
 - Installs `erofs.exe`, `Mount-Erofs.ps1`, and `LICENSE.txt` into
   `%ProgramFiles%\erofs-win-driver\`.
 - Appends the install dir to the **system** `PATH`.
+- Registers the `erofs-mount` WinFsp.Launcher class for the auto-mount helper,
+  with Start/Stop/List limited to `SYSTEM` and `Administrators` (WinFsp's
+  default service-instance DACL).
 - Adds Explorer right-click "Mount as erofs" on `.img` files (via
   `HKCR\SystemFileAssociations\.img\shell\MountAsErofs` — non-destructive;
   the built-in Disk Management "Mount" verb keeps working for VHD/ISO).

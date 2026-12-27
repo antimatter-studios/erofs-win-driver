@@ -109,6 +109,8 @@ A `<PATH>` that cannot be written is refused before anything is mounted. If the 
 
 **Caveat: the overlay is in-memory.** Large writes can OOM. There is no streaming-to-disk overflow path. If you intend to write multi-GB into a mounted volume, use `--scratch-rebuild` and ensure host RAM is proportional to the changes.
 
+**Privileges and access.** The auto-mount watcher runs as `SYSTEM` and asks WinFsp.Launcher to spawn `erofs.exe mount`. The `erofs-mount` launcher class accepts Start/Stop/List only from `SYSTEM` and `Administrators`, and `erofs.exe` loads WinFsp's DLL by full path from the registered `InstallDir` before WinFsp initializes. Mounted files report a fixed security descriptor: `SYSTEM` and `Administrators` have full control, while `Everyone` can read and traverse but not modify. Writing to the overlay therefore requires an elevated administrator (or a `SYSTEM` process); `--ro` rejects writes for every caller.
+
 The right-click verb invokes [`installer/Mount-Erofs.ps1`](./installer/Mount-Erofs.ps1) which takes a `-ReadOnly` switch. To force the verb itself read-only, edit `HKCR\SystemFileAssociations\.img\shell\MountAsErofs\command` to add `-ReadOnly` to the script invocation.
 
 To force every auto-mount through `ErofsWatcher` to be read-only, edit `HKLM\SOFTWARE\WOW6432Node\WinFsp\Services\erofs-mount\CommandLine` (32-bit registry view) and append ` --ro` to the default `mount %2 --drive %1 --part %3` template.

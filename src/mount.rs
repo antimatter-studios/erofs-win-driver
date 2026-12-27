@@ -1594,6 +1594,25 @@ pub struct PathSecurity {
     pub attributes: u32,
 }
 
+/// The fixed self-relative security descriptor reported for every mounted
+/// path: ADMINISTRATORS owns it, SYSTEM and Administrators have full control,
+/// and Everyone can read and traverse but not modify. The auto-mount service
+/// launches mounts as SYSTEM, so the descriptor must not let every local user
+/// write to them.
+pub const MOUNT_SECURITY_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;WD)";
+
+/// Copy `descriptor` into `out` when it fits, returning its length (the size
+/// WinFsp must allocate). A too-small buffer is left untouched.
+pub fn write_security_descriptor(descriptor: &[u8], out: Option<&mut [u8]>) -> u64 {
+    let needed = descriptor.len() as u64;
+    if let Some(out) = out {
+        if out.len() >= descriptor.len() {
+            out[..descriptor.len()].copy_from_slice(descriptor);
+        }
+    }
+    needed
+}
+
 /// The NTSTATUS, as its raw value, that a reader error is returned to
 /// Windows as.
 ///
@@ -1758,10 +1777,11 @@ mod winfsp_adapter {
     //! of `rust-fs-erofs` (MIT) flow upward into the GPL-3 unit cleanly
     //! under the GPL-3's one-way compatibility rule.
 
-    use anyhow::{anyhow, Context, Result};
+    use anyhow::{anyhow, bail, Context, Result};
     use std::collections::BTreeSet;
-    use std::ffi::c_void;
-    use std::sync::Mutex;
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::sync::{Mutex, OnceLock};
     use widestring::U16CStr;
     use windows::Win32::Foundation::{
         STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST,
@@ -1788,7 +1808,10 @@ mod winfsp_adapter {
     use crate::read_whole::read_whole;
     use fs_erofs::{FileType, Filesystem, Inode};
 
-    use super::{allocation_size_for, Mount, OverlayEntry, OverlayLookup, WriteMode};
+    use super::{
+        allocation_size_for, write_security_descriptor, Mount, OverlayEntry, OverlayLookup,
+        WriteMode,
+    };
 
     /// IO_REPARSE_TAG_SYMLINK — Microsoft public symlink tag. We surface
     /// EROFS symlinks as Windows reparse points so Explorer can render
@@ -1804,6 +1827,150 @@ mod winfsp_adapter {
     /// -1, so a corrupt image would render as 1969 instead of being
     /// clamped to the far future where it belongs.
     use winfsp_fs_skeleton::translate::unix_to_filetime;
+
+    /// The built-in mounted-path descriptor, parsed once into the self-relative
+    /// bytes WinFsp copies to callers.
+    fn mount_security_descriptor() -> &'static [u8] {
+        static DESCRIPTOR: OnceLock<Vec<u8>> = OnceLock::new();
+        DESCRIPTOR.get_or_init(|| {
+            parse_sddl(super::MOUNT_SECURITY_SDDL)
+                .expect("the built-in mounted-path security descriptor is valid SDDL")
+        })
+    }
+
+    /// Convert an SDDL string into a self-relative security descriptor.
+    fn parse_sddl(sddl: &str) -> Result<Vec<u8>> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{GetSecurityDescriptorLength, PSECURITY_DESCRIPTOR};
+
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let mut size = 0u32;
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                Some(&mut size),
+            )
+        }
+        .map_err(|e| anyhow!("parsing security descriptor SDDL: {e}"))?;
+        if descriptor.0.is_null() {
+            bail!("parsing security descriptor SDDL returned a null descriptor");
+        }
+        let len = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
+        let bytes = unsafe { std::slice::from_raw_parts(descriptor.0.cast::<u8>(), len) }.to_vec();
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        Ok(bytes)
+    }
+
+    /// The WinFsp DLL this target links against.
+    fn winfsp_dll_name() -> Result<&'static str> {
+        if cfg!(target_arch = "x86_64") {
+            Ok("winfsp-x64.dll")
+        } else if cfg!(target_arch = "x86") {
+            Ok("winfsp-x86.dll")
+        } else if cfg!(target_arch = "aarch64") {
+            Ok("winfsp-a64.dll")
+        } else {
+            bail!("unsupported architecture for WinFsp")
+        }
+    }
+
+    /// Read WinFsp's `InstallDir` from the 32-bit view, then the native view
+    /// (ARM64 installers write there directly).
+    fn winfsp_install_dir() -> Option<OsString> {
+        use windows::core::w;
+
+        fn read(subkey: windows::core::PCWSTR) -> Option<OsString> {
+            use windows::core::w;
+            use windows::Win32::Foundation::ERROR_SUCCESS;
+            use windows::Win32::System::Registry::{
+                RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+            };
+
+            let mut size = 0u32;
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    subkey,
+                    w!("InstallDir"),
+                    RRF_RT_REG_SZ,
+                    None,
+                    None,
+                    Some(&mut size),
+                )
+            };
+            if status != ERROR_SUCCESS || size < 2 {
+                return None;
+            }
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    subkey,
+                    w!("InstallDir"),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(buf.as_mut_ptr().cast()),
+                    Some(&mut size),
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            while buf.last() == Some(&0) {
+                buf.pop();
+            }
+            if buf.is_empty() {
+                None
+            } else {
+                Some(OsString::from_wide(&buf))
+            }
+        }
+
+        read(w!("SOFTWARE\\WOW6432Node\\WinFsp")).or_else(|| read(w!("SOFTWARE\\WinFsp")))
+    }
+
+    /// Load WinFsp's DLL from its registered full path before `winfsp_init()`,
+    /// whose own first `LoadLibraryW` is by bare name. Once this full-path
+    /// module is loaded, that bare-name call resolves to it, so a searched
+    /// directory cannot supply the DLL instead.
+    fn preload_winfsp_dll() -> Result<()> {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::LibraryLoader::{
+            LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+
+        let install_dir = winfsp_install_dir().ok_or_else(|| {
+            anyhow!(
+                "WinFsp is not installed: HKLM\\SOFTWARE\\WOW6432Node\\WinFsp\\InstallDir is missing"
+            )
+        })?;
+        let dll = std::path::Path::new(&install_dir)
+            .join("bin")
+            .join(winfsp_dll_name()?);
+        let wide: Vec<u16> = dll
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let _module = unsafe {
+            LoadLibraryExW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map_err(|e| anyhow!("loading WinFsp DLL {}: {e}", dll.display()))?;
+        Ok(())
+    }
 
     /// EROFS seconds, narrowed for the shared converter.
     fn erofs_seconds(secs: u64) -> i64 {
@@ -2052,7 +2219,7 @@ mod winfsp_adapter {
         fn get_security_by_name(
             &self,
             file_name: &U16CStr,
-            _security_descriptor: Option<&mut [c_void]>,
+            security_descriptor: Option<&mut [c_void]>,
             _resolve_reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
         ) -> FspResult<FileSecurity> {
             let unix_path = winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
@@ -2065,9 +2232,13 @@ mod winfsp_adapter {
                 .map_err(|status| {
                     winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
                 })?;
+            let descriptor = mount_security_descriptor();
+            let out = security_descriptor.map(|buffer| unsafe {
+                std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), buffer.len())
+            });
             Ok(FileSecurity {
                 reparse: sec.reparse,
-                sz_security_descriptor: 0,
+                sz_security_descriptor: write_security_descriptor(descriptor, out),
                 attributes: sec.attributes,
             })
         }
@@ -2625,6 +2796,7 @@ mod winfsp_adapter {
     /// empty directory. Blocks until the user presses Ctrl-C, then
     /// unmounts. Mirrors `ext4-win-driver`'s `run` entry point.
     pub fn run(mount: Mount, mount_point: &str) -> Result<()> {
+        preload_winfsp_dll()?;
         let _init = winfsp::winfsp_init().context("WinFsp not installed?")?;
 
         let read_only = mount.write_mode == WriteMode::ReadOnly;
