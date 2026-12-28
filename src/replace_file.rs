@@ -724,13 +724,14 @@ mod tests {
         fs::write(&output, b"earlier").unwrap();
         // The destination is restricted: owner full control, Everyone read.
         set_dacl(&output, "D:P(A;;FA;;;OW)(A;;GRGX;;;WD)");
+        let before = dacl_sddl(&output);
 
         replace_with(&output, |file| file.write_all(b"new"), || Ok(())).unwrap();
         assert_eq!(fs::read(&output).unwrap(), b"new");
         let after = dacl_sddl(&output);
-        assert!(
-            after.contains("D:P(A;;FA;;;OW)(A;;GRGX;;;WD)"),
-            "the destination's protected DACL was not preserved: {after}"
+        assert_eq!(
+            after, before,
+            "the destination's protected DACL was not preserved"
         );
 
         // A new output in the same permissive directory is owner-only too.
@@ -738,7 +739,9 @@ mod tests {
         replace_with(&fresh, |file| file.write_all(b"private"), || Ok(())).unwrap();
         let fresh_sddl = dacl_sddl(&fresh);
         assert!(
-            fresh_sddl.contains("D:P(A;;FA;;;OW)"),
+            fresh_sddl.contains("D:P")
+                && fresh_sddl.contains("(A;;FA;;;OW)")
+                && !fresh_sddl.contains(";;;WD)"),
             "a new output inherited permissions from the directory: {fresh_sddl}"
         );
     }
