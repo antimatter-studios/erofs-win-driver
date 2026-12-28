@@ -308,8 +308,8 @@ mod tests {
     #[cfg(all(windows, feature = "mount"))]
     #[test]
     fn a_restricted_dacl_destination_keeps_its_dacl_across_replacement() {
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{LocalFree, BOOL, ERROR_SUCCESS, HLOCAL};
+        use windows::core::{BOOL, PCWSTR};
+        use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
         use windows::Win32::Security::Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW,
             ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
