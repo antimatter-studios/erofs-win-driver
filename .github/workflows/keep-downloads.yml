@@ -63,6 +63,13 @@ jobs:
         shell: bash
         run: bash scripts/fetch-winfsp-msi.sh
 
+  chore:
+    name: chore from the family installer
+    # install-chore keeps its last verified tarball for an outage of the
+    # release host. Only a run on main saves the entry every ref can read, so
+    # main installs chore here on every platform the CI installs it on.
+    uses: antimatter-studios/rust-fs-core/.github/workflows/keep-chore.yml@latest
+
   sibling:
     name: ext4-win-driver's installer
     runs-on: windows-latest
