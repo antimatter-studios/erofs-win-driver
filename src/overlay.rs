@@ -242,6 +242,50 @@ pub enum OverlayLookup {
     Miss,
 }
 
+/// Stable per-path object identifiers for open handles (#138).
+///
+/// A path's identity survives content modifications but changes when the
+/// object at that path is replaced or recreated. An open handle remembers
+/// the identity it opened and can tell a stale path from its own object.
+struct PathIds {
+    next: u64,
+    by_path: BTreeMap<String, u64>,
+}
+
+impl PathIds {
+    fn new() -> Self {
+        Self {
+            next: 1,
+            by_path: BTreeMap::new(),
+        }
+    }
+
+    fn ensure(&mut self, key: &str) -> u64 {
+        if let Some(&id) = self.by_path.get(key) {
+            return id;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.by_path.insert(key.to_string(), id);
+        id
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.by_path.remove(key);
+    }
+
+    fn remove_prefix(&mut self, key: &str) {
+        let prefix = child_prefix(key);
+        self.by_path
+            .retain(|k, _| k != key && !k.starts_with(&prefix));
+    }
+
+    fn replace(&mut self, key: &str) -> u64 {
+        self.remove(key);
+        self.ensure(key)
+    }
+}
+
 /// Read-write overlay layered atop the read-only EROFS underlay.
 pub struct Overlay {
     /// Path → overlay state. Paths are stored normalised
@@ -252,6 +296,9 @@ pub struct Overlay {
     /// Their old underlay subtree stays hidden, while overlay-created
     /// children beneath them remain visible.
     opaque_dirs: RwLock<BTreeSet<String>>,
+    /// Path → stable object identity for open handles. Kept beside the
+    /// entries so overlay serialisation is unchanged.
+    path_ids: RwLock<PathIds>,
     /// The file the overlay lies over, which a dismount's output must not
     /// replace. `None` for a device, or if there is no underlay.
     image: Option<ImageFile>,
@@ -270,6 +317,7 @@ impl Overlay {
         Self {
             entries: RwLock::new(BTreeMap::new()),
             opaque_dirs: RwLock::new(BTreeSet::new()),
+            path_ids: RwLock::new(PathIds::new()),
             image: None,
         }
     }
@@ -292,6 +340,21 @@ impl Overlay {
     /// reports zero.
     pub fn changes_count(&self) -> usize {
         self.entries.read().expect("overlay lock poisoned").len()
+    }
+
+    /// The stable identity of the object at `path`, minting one if the
+    /// path has not been observed yet.
+    pub fn ensure_object_id(&self, path: &str) -> u64 {
+        let key = normalize_path(path);
+        let mut ids = self.path_ids.write().expect("overlay lock poisoned");
+        ids.ensure(&key)
+    }
+
+    /// The identity already assigned to `path`, if it has one.
+    pub fn object_id(&self, path: &str) -> Option<u64> {
+        let key = normalize_path(path);
+        let ids = self.path_ids.read().expect("overlay lock poisoned");
+        ids.by_path.get(&key).copied()
     }
 
     /// Look up `path` in the overlay. The WinFsp adapter calls this
@@ -335,7 +398,8 @@ impl Overlay {
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
-        lift_recreated_ancestors(&mut map, &mut opaque, &key);
+        let mut ids = self.path_ids.write().expect("overlay lock poisoned");
+        lift_recreated_ancestors(&mut map, &mut opaque, &mut ids, &key);
         opaque.remove(&key);
         let mtime = now_seconds();
         // `lift_recreated_ancestors` made every deleted ancestor opaque.
@@ -369,7 +433,8 @@ impl Overlay {
                 origin: None,
             },
         };
-        map.insert(key, entry);
+        map.insert(key.clone(), entry);
+        ids.ensure(&key);
     }
 
     /// Stage `path` as a brand-new file (no underlay counterpart).
@@ -395,10 +460,11 @@ impl Overlay {
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
-        lift_recreated_ancestors(&mut map, &mut opaque, &key);
+        let mut ids = self.path_ids.write().expect("overlay lock poisoned");
+        lift_recreated_ancestors(&mut map, &mut opaque, &mut ids, &key);
         opaque.remove(&key);
         map.insert(
-            key,
+            key.clone(),
             OverlayEntry::Created {
                 content,
                 mode,
@@ -407,6 +473,7 @@ impl Overlay {
                 origin,
             },
         );
+        ids.replace(&key);
     }
 
     /// Stage `path` as a brand-new directory. Where the underlay is hidden
@@ -439,14 +506,17 @@ impl Overlay {
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
+        let mut ids = self.path_ids.write().expect("overlay lock poisoned");
         let was_deleted = matches!(map.get(&key), Some(OverlayEntry::Deleted));
-        lift_recreated_ancestors(&mut map, &mut opaque, &key);
+        lift_recreated_ancestors(&mut map, &mut opaque, &mut ids, &key);
         let under_opaque = has_opaque_ancestor(&opaque, &key);
         let was_opaque = opaque.contains(&key);
         if (was_deleted || under_opaque) && !keep_children {
             let prefix = child_prefix(&key);
             map.retain(|k, _| !k.starts_with(&prefix));
             opaque.retain(|o| !o.starts_with(&prefix));
+            ids.remove_prefix(&key);
+            ids.ensure(&key);
         }
         map.insert(
             key.clone(),
@@ -458,6 +528,9 @@ impl Overlay {
                 opaque: false,
             },
         );
+        if keep_children {
+            ids.replace(&key);
+        }
         if was_deleted || under_opaque || was_opaque {
             opaque.insert(key);
         } else {
@@ -475,9 +548,11 @@ impl Overlay {
         let key = normalize_path(path);
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
+        let mut ids = self.path_ids.write().expect("overlay lock poisoned");
         let prefix = child_prefix(&key);
         map.retain(|k, _| k == &key || !k.starts_with(&prefix));
         opaque.retain(|o| o != &key && !o.starts_with(&prefix));
+        ids.remove_prefix(&key);
         map.insert(key, OverlayEntry::Deleted);
     }
 
@@ -495,6 +570,8 @@ impl Overlay {
                 .next()
                 .is_some_and(|(k, _)| k.starts_with(&prefix));
         if !holds_entries {
+            let mut ids = self.path_ids.write().expect("overlay lock poisoned");
+            ids.remove_prefix(&key);
             map.insert(key, OverlayEntry::Deleted);
         }
     }
@@ -520,6 +597,7 @@ impl Overlay {
         }
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
+        let mut ids = self.path_ids.write().expect("overlay lock poisoned");
         match map.get(&from_key) {
             Some(OverlayEntry::Deleted) => return Err("rename: source is a tombstone"),
             Some(_) => {}
@@ -527,7 +605,7 @@ impl Overlay {
                 return Err("rename: source has no overlay entry; caller must stage source first")
             }
         }
-        rename_subtree_locked(&mut map, &mut opaque, &from_key, &to_key)?;
+        rename_subtree_locked(&mut map, &mut opaque, &mut ids, &from_key, &to_key)?;
         Ok(())
     }
 
@@ -545,10 +623,11 @@ impl Overlay {
         }
         let mut map = self.entries.write().expect("overlay lock poisoned");
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
+        let mut ids = self.path_ids.write().expect("overlay lock poisoned");
         if matches!(map.get(&from_key), Some(OverlayEntry::Deleted)) {
             return Err("rename: source is a tombstone");
         }
-        rename_subtree_locked(&mut map, &mut opaque, &from_key, &to_key)?;
+        rename_subtree_locked(&mut map, &mut opaque, &mut ids, &from_key, &to_key)?;
         Ok(())
     }
 
@@ -563,6 +642,10 @@ impl Overlay {
         let prefix = child_prefix(&key);
         map.retain(|k, _| k != &key && !k.starts_with(&prefix));
         opaque.retain(|o| o != &key && !o.starts_with(&prefix));
+        self.path_ids
+            .write()
+            .expect("overlay lock poisoned")
+            .remove_prefix(&key);
     }
 
     /// Return every overlay entry whose parent directory is `dir`.
@@ -612,6 +695,11 @@ impl Overlay {
         let mut opaque = self.opaque_dirs.write().expect("overlay lock poisoned");
         entries.clear();
         opaque.clear();
+        self.path_ids
+            .write()
+            .expect("overlay lock poisoned")
+            .by_path
+            .clear();
     }
 
     /// Take a snapshot of every overlay entry as `(path, entry)` pairs,
@@ -687,6 +775,7 @@ fn proper_ancestors(key: &str) -> Vec<String> {
 fn lift_recreated_ancestors(
     map: &mut BTreeMap<String, OverlayEntry>,
     opaque: &mut BTreeSet<String>,
+    ids: &mut PathIds,
     key: &str,
 ) {
     let ancestors = proper_ancestors(key);
@@ -711,6 +800,8 @@ fn lift_recreated_ancestors(
                     opaque: false,
                 },
             );
+            ids.remove_prefix(ancestor);
+            ids.ensure(ancestor);
         } else if map.get(ancestor).is_none() {
             map.insert(
                 ancestor.clone(),
@@ -722,6 +813,8 @@ fn lift_recreated_ancestors(
                     opaque: false,
                 },
             );
+            ids.remove_prefix(ancestor);
+            ids.ensure(ancestor);
         }
         opaque.insert(ancestor.clone());
     }
@@ -732,6 +825,7 @@ fn lift_recreated_ancestors(
 fn rename_subtree_locked(
     map: &mut BTreeMap<String, OverlayEntry>,
     opaque: &mut BTreeSet<String>,
+    ids: &mut PathIds,
     from: &str,
     to: &str,
 ) -> Result<(), &'static str> {
@@ -746,7 +840,12 @@ fn rename_subtree_locked(
 
     // A deleted parent of the destination is recreated, as it is for a
     // creation there: its tombstone would hide everything moved below it.
-    lift_recreated_ancestors(map, opaque, to);
+    lift_recreated_ancestors(map, opaque, ids, to);
+
+    // Both prefixes change identity here: the destination's old objects are
+    // replaced, and the moved objects are re-identified at their new paths.
+    ids.remove_prefix(to);
+    ids.remove_prefix(from);
 
     // Replace anything already staged at the destination.
     let was_deleted = matches!(map.get(to), Some(OverlayEntry::Deleted));

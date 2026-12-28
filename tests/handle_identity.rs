@@ -62,8 +62,9 @@ fn an_open_handle_follows_rename_and_leaves_the_recreated_path_alone() {
     m.rename_path("/a.txt", "/b.txt", false).expect("rename");
     m.create_path("/a.txt", false).expect("recreate /a.txt");
 
-    m.handle_write(&handle, 0, b"NEW").expect("write via old handle");
-    assert_eq!(m.read_path("/b.txt").unwrap(), b"NEW");
+    m.handle_write(&handle, 0, b"NEW")
+        .expect("write via old handle");
+    assert_eq!(m.read_path("/b.txt").unwrap(), b"NEWginal bytes\n");
     assert_eq!(
         m.read_path("/a.txt").unwrap(),
         b"",
@@ -100,7 +101,8 @@ fn delete_on_close_deletes_the_renamed_object_and_not_the_old_path() {
     m.rename_path("/a.txt", "/b.txt", false).expect("rename");
     m.create_path("/a.txt", false).expect("recreate /a.txt");
     let recreated = m.open_handle("/a.txt").expect("open recreated /a.txt");
-    m.handle_write(&recreated, 0, b"KEEP").expect("write recreated path");
+    m.handle_write(&recreated, 0, b"KEEP")
+        .expect("write recreated path");
 
     m.handle_set_delete(&renamed, true).expect("mark delete");
     m.handle_cleanup(&renamed, true).expect("cleanup delete");
