@@ -5,9 +5,9 @@
 //! kept in `actions/cache`, and used once it passes that checksum again. chore
 //! comes from rust-fs-core's install-chore action, which keeps its own
 //! verified copy and is tested there; what is held here is that nothing goes
-//! around it. These checks run the download scripts with a stand-in `curl`,
-//! and read the workflows as text; they need bash, but no network and no
-//! Windows.
+//! around it. These checks run the download scripts with a stand-in `curl`
+//! and release API, and read the workflows as text; they need bash and jq,
+//! but no network and no Windows.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,9 +33,17 @@ const PUBLISHED: &str = "the published bytes\n";
 const SHA256: &str = "0b61bacf1b9e06b3c5239fc37519c10ba314e426c59a3f441ebd875cecd44baf";
 const TAMPERED: &str = "the tampered bytes!\n";
 
-/// Defines `curl` for the script under test: it answers 504, or writes
-/// `$SERVED` to the `-o` file. Read through `BASH_ENV`.
-const CURL: &str = r#"curl() {
+/// Defines `curl` and `gh` for the script under test, read through `BASH_ENV`.
+/// `curl` answers 504, or writes `$SERVED` to the `-o` file. `gh api` puts
+/// `releases.json` through the caller's own filter, and `gh` does nothing else.
+const STAND_INS: &str = r#"gh() {
+    if [ "$1" != api ] || [ "$3" != --jq ]; then
+        echo "stand-in gh: $*" >&2
+        return 2
+    fi
+    jq -r "$4" releases.json
+}
+curl() {
     local out=
     while [ $# -gt 0 ]; do
         if [ "$1" = -o ]; then out="$2"; shift; fi
@@ -65,13 +73,35 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// An empty directory of this test's own.
+/// An empty directory of this test's own. `KEPT_SANDBOX` keeps the run inside
+/// `no_test_here_reaches_the_real_release_api` out of this one's directories.
 fn sandbox(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("kept-{name}"));
+    let run = std::env::var("KEPT_SANDBOX").unwrap_or_default();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("kept-{run}{name}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create the sandbox");
-    fs::write(dir.join("env.sh"), CURL).expect("write the stand-in curl");
+    fs::write(dir.join("env.sh"), STAND_INS).expect("write the stand-ins");
+    fs::write(dir.join("releases.json"), releases()).expect("write the releases");
     dir
+}
+
+/// One release holding every file the fetch scripts look for, each published
+/// with `SHA256`.
+fn releases() -> String {
+    let assets = [
+        "llvm-mingw-20990102-ucrt-x86_64.zip",
+        "llvm-mingw-20990102-ucrt-aarch64.zip",
+        "clang+llvm-99.1.7-x86_64-pc-windows-msvc.tar.zst",
+        "clang+llvm-99.1.7-aarch64-pc-windows-msvc.tar.zst",
+        "winfsp-99.10.1.msi",
+    ]
+    .map(|name| {
+        format!(
+            r#"{{"name":"{name}","digest":"sha256:{SHA256}","browser_download_url":"https://github.com/o/r/releases/download/v1/{name}"}}"#
+        )
+    })
+    .join(",");
+    format!(r#"[{{"draft":false,"prerelease":false,"assets":[{assets}]}}]"#)
 }
 
 /// Runs a script in `dir`; `served` is what the host sends, `None` a 504.
@@ -192,7 +222,7 @@ fn every_toolchain_file_is_checked_and_survives_an_outage() {
         }
 
         // The same files, kept, with the host down.
-        fs::write(dir.join("env.sh"), format!("{CURL}{UNPACK}")).expect("write the stand-ins");
+        fs::write(dir.join("env.sh"), format!("{STAND_INS}{UNPACK}")).expect("write the stand-ins");
         for (file, want) in &files {
             fs::create_dir_all(dir.join(keep)).expect("create the kept directory");
             fs::write(dir.join(keep).join(file), want).expect("keep a copy");

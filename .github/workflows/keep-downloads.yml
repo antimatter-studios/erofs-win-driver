@@ -15,7 +15,10 @@ on:
     paths:
       - scripts/fetch-llvm.sh
       - scripts/fetch-winfsp-msi.sh
+      - scripts/fetch-newest.sh
       - scripts/kept-download.sh
+      - scripts/newest-key.sh
+      - scripts/newest-release.sh
       - scripts/sibling-setup.sh
       - installer/build.ps1
       - .github/workflows/keep-downloads.yml
@@ -37,14 +40,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: resolve the newest LLVM-MinGW and LLVM
+        id: newest-llvm
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/newest-key.sh llvm ${{ matrix.llvm_arch }}
+
       - name: keep the verified LLVM archives for when their host is down
         uses: actions/cache@v4
         with:
           path: tmp/kept-downloads
-          key: kept-llvm-${{ matrix.llvm_arch }}-${{ hashFiles('scripts/fetch-llvm.sh') }}
+          key: newest-llvm-${{ matrix.llvm_arch }}-${{ steps.newest-llvm.outputs.key }}
+          restore-keys: newest-llvm-${{ matrix.llvm_arch }}-
 
       - name: fetch LLVM-MinGW (gnullvm toolchain) and LLVM
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/fetch-llvm.sh ${{ matrix.llvm_arch }}
 
   winfsp-msi:
@@ -53,14 +66,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: resolve the newest WinFsp
+        id: newest-winfsp
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/newest-key.sh winfsp
+
       - name: keep the WinFsp MSI for when its host is down
         uses: actions/cache@v4
         with:
           path: installer/redist
-          key: kept-winfsp-msi-${{ hashFiles('installer/build.ps1') }}
+          key: newest-winfsp-msi-${{ steps.newest-winfsp.outputs.key }}
+          restore-keys: newest-winfsp-msi-
 
       - name: fetch the WinFsp MSI the installer bundles
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/fetch-winfsp-msi.sh
 
   chore:
