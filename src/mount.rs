@@ -10,20 +10,23 @@
 //! mutating WinFsp callback that would otherwise need wiring just inherits
 //! the trait's default `STATUS_INVALID_DEVICE_REQUEST`. WinFsp's
 //! `read_only_volume` flag is also set on `VolumeParams`, which is the
-//! primary gate — Explorer renders the drive as RO, the cache manager
-//! short-circuits writes, and the few callbacks that *do* dispatch
-//! (notably `set_security`) accept-and-ignore so common Explorer flows
-//! don't error out.
+//! primary gate — Explorer renders the drive as RO, and the cache manager
+//! short-circuits writes. Every mounted path reports one fixed security
+//! descriptor (`get_security_by_name`, `get_security`); EROFS carries no
+//! Windows ACLs and the overlay does not stage them, so `set_security`
+//! reports `STATUS_NOT_SUPPORTED` rather than discarding a change as
+//! success.
 //!
 //! Structure mirrors `ext4-win-driver/src/mount.rs` for consistency
 //! across our Windows driver family. Code was written independently;
 //! no verbatim copies of winfsp-rs example filesystems or erofs-utils.
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
 #[cfg(feature = "overlay-sidecar")]
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fs_core::BlockRead;
 use fs_erofs::Filesystem;
@@ -132,6 +135,35 @@ pub enum WriteMode {
     ReadOnly,
 }
 
+/// One open file handle owned by a caller of the portable handle layer
+/// (and by the WinFsp adapter on Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenHandle {
+    id: u64,
+    /// Whether the opened object is a directory.
+    pub is_dir: bool,
+}
+
+struct HandleEntry {
+    path: String,
+    object_id: u64,
+    deleting: bool,
+}
+
+struct HandleRegistry {
+    next: u64,
+    entries: BTreeMap<u64, HandleEntry>,
+}
+
+impl HandleRegistry {
+    fn new() -> Self {
+        Self {
+            next: 1,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
 /// RAII handle around an opened `fs_erofs::Filesystem`.
 ///
 /// `pub(crate)` fields so the WinFsp adapter (defined further down) and
@@ -168,6 +200,9 @@ pub struct Mount {
     /// `ReadOnly` and every mutating callback returns
     /// `STATUS_MEDIA_WRITE_PROTECTED` (under `feature = "mount"`).
     pub write_mode: WriteMode,
+    /// Open handles, keyed by an opaque id, remembering each handle's
+    /// current path and the identity of the object it was opened on (#138).
+    handles: Mutex<HandleRegistry>,
 }
 
 // `Filesystem` is `Send + Sync` (it holds an `Arc<dyn BlockRead>`),
@@ -261,6 +296,7 @@ impl Mount {
             overlay: Arc::new(Overlay::over(image)),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
+            handles: Mutex::new(HandleRegistry::new()),
         })
     }
 
@@ -328,6 +364,7 @@ impl Mount {
             overlay: Arc::new(Overlay::over(image)),
             dismount_policy: DismountPolicy::default(),
             write_mode: WriteMode::default(),
+            handles: Mutex::new(HandleRegistry::new()),
         })
     }
 
@@ -522,6 +559,183 @@ impl Mount {
         Ok(())
     }
 
+    /// Open a handle on the merged view's object at `unix_path` (#138).
+    /// The handle remembers the object's current path and its stable
+    /// identity, so a later rename can follow it and a later deletion or
+    /// recreation makes operations through it fail with
+    /// `STATUS_FILE_CLOSED` instead of touching the new object.
+    pub fn open_handle(&self, unix_path: &str) -> std::result::Result<OpenHandle, i32> {
+        let path = normalize_path(unix_path);
+        let is_dir = match self.overlay.lookup(&path) {
+            OverlayLookup::Deleted => return Err(ntstatus::OBJECT_NAME_NOT_FOUND),
+            OverlayLookup::Hit(entry) => entry.is_dir(),
+            OverlayLookup::Miss => {
+                let inode = self.fs.lookup_path(&path).map_err(|e| ntstatus_for(&e))?;
+                inode.is_dir()
+            }
+        };
+        let object_id = self.current_object_id(&path)?;
+        let mut registry = self.handles.lock().expect("handles lock poisoned");
+        let id = registry.next;
+        registry.next += 1;
+        registry.entries.insert(
+            id,
+            HandleEntry {
+                path,
+                object_id,
+                deleting: false,
+            },
+        );
+        Ok(OpenHandle { id, is_dir })
+    }
+
+    /// Identity of the object currently visible at `path`.
+    fn current_object_id(&self, path: &str) -> std::result::Result<u64, i32> {
+        match self.overlay.lookup(path) {
+            OverlayLookup::Deleted => Err(ntstatus::OBJECT_NAME_NOT_FOUND),
+            OverlayLookup::Hit(_) => Ok(self.overlay.ensure_object_id(path)),
+            OverlayLookup::Miss => {
+                self.fs.lookup_path(path).map_err(|e| ntstatus_for(&e))?;
+                Ok(self.overlay.ensure_object_id(path))
+            }
+        }
+    }
+
+    /// Resolve a handle to its object's current path, validated against
+    /// the identity the handle was opened on. A handle whose object was
+    /// deleted or replaced reports `STATUS_FILE_CLOSED`.
+    pub fn handle_path(&self, handle: &OpenHandle) -> std::result::Result<String, i32> {
+        let (path, object_id) = {
+            let registry = self.handles.lock().expect("handles lock poisoned");
+            let entry = registry
+                .entries
+                .get(&handle.id)
+                .ok_or(ntstatus::FILE_CLOSED)?;
+            (entry.path.clone(), entry.object_id)
+        };
+        match self.current_object_id(&path) {
+            Ok(current) if current == object_id => Ok(path),
+            _ => Err(ntstatus::FILE_CLOSED),
+        }
+    }
+
+    /// Write at `offset` through an open handle.
+    pub fn handle_write(
+        &self,
+        handle: &OpenHandle,
+        offset: u64,
+        buf: &[u8],
+    ) -> std::result::Result<(), i32> {
+        if self.write_mode == WriteMode::ReadOnly {
+            return Err(ntstatus::MEDIA_WRITE_PROTECTED);
+        }
+        let path = self.handle_path(handle)?;
+        self.write_path(&path, offset, buf)
+            .map_err(|_| ntstatus::INVALID_DEVICE_REQUEST)
+    }
+
+    /// Resize the file an open handle refers to.
+    pub fn handle_set_size(
+        &self,
+        handle: &OpenHandle,
+        new_size: u64,
+    ) -> std::result::Result<(), i32> {
+        if self.write_mode == WriteMode::ReadOnly {
+            return Err(ntstatus::MEDIA_WRITE_PROTECTED);
+        }
+        let path = self.handle_path(handle)?;
+        self.set_size_path(&path, new_size)
+            .map_err(|_| ntstatus::INVALID_DEVICE_REQUEST)
+    }
+
+    /// Record the per-handle delete disposition (`set_delete`).
+    pub fn handle_set_delete(
+        &self,
+        handle: &OpenHandle,
+        delete_file: bool,
+    ) -> std::result::Result<(), i32> {
+        if self.write_mode == WriteMode::ReadOnly {
+            return Err(ntstatus::MEDIA_WRITE_PROTECTED);
+        }
+        self.handle_path(handle)?;
+        let mut registry = self.handles.lock().expect("handles lock poisoned");
+        let entry = registry
+            .entries
+            .get_mut(&handle.id)
+            .ok_or(ntstatus::FILE_CLOSED)?;
+        entry.deleting = delete_file;
+        Ok(())
+    }
+
+    /// Complete a handle's delete-on-close disposition during cleanup.
+    /// `cleanup_delete` is WinFsp's `FspCleanupDelete` flag, which also
+    /// covers `FILE_DELETE_ON_CLOSE` where `set_delete` is not called.
+    pub fn handle_cleanup(
+        &self,
+        handle: &OpenHandle,
+        cleanup_delete: bool,
+    ) -> std::result::Result<(), i32> {
+        let deleting = {
+            let registry = self.handles.lock().expect("handles lock poisoned");
+            registry
+                .entries
+                .get(&handle.id)
+                .ok_or(ntstatus::FILE_CLOSED)?
+                .deleting
+        };
+        if !(deleting || cleanup_delete) {
+            return Ok(());
+        }
+        if self.write_mode == WriteMode::ReadOnly {
+            return Ok(());
+        }
+        let path = self.handle_path(handle)?;
+        self.overlay.delete(&path);
+        Ok(())
+    }
+
+    /// Drop a closed handle from the registry.
+    pub fn close_handle(&self, handle: &OpenHandle) {
+        self.handles
+            .lock()
+            .expect("handles lock poisoned")
+            .entries
+            .remove(&handle.id);
+    }
+
+    /// Move every open handle at `from` (or beneath it) to `to`, keeping
+    /// its identity on the object that moved there.
+    fn relocate_handles(&self, from: &str, to: &str) {
+        let from = normalize_path(from);
+        let to = normalize_path(to);
+        if from == to {
+            return;
+        }
+        let from_prefix = format!("{from}/");
+        let mut registry = self.handles.lock().expect("handles lock poisoned");
+        let moved: Vec<(u64, String)> = registry
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                if entry.path == from {
+                    Some((*id, to.clone()))
+                } else {
+                    entry
+                        .path
+                        .strip_prefix(&from_prefix)
+                        .map(|rest| (*id, format!("{to}/{rest}")))
+                }
+            })
+            .collect();
+        for (id, new_path) in moved {
+            let new_id = self.current_object_id(&new_path).unwrap_or(0);
+            if let Some(entry) = registry.entries.get_mut(&id) {
+                entry.path = new_path;
+                entry.object_id = new_id;
+            }
+        }
+    }
+
     /// Refuse a normalised path with an ancestor that the merged view has as
     /// anything but a directory, or that never existed. Nothing beneath such
     /// an ancestor is reachable, and a rebuild drops whatever is staged there.
@@ -562,6 +776,17 @@ impl Mount {
     /// directory, or below a parent that never existed, is refused before
     /// anything is staged.
     pub fn rename_path(
+        &self,
+        from: &str,
+        to: &str,
+        replace_if_exists: bool,
+    ) -> std::result::Result<(), &'static str> {
+        self.rename_path_inner(from, to, replace_if_exists)?;
+        self.relocate_handles(from, to);
+        Ok(())
+    }
+
+    fn rename_path_inner(
         &self,
         from: &str,
         to: &str,
@@ -1608,6 +1833,10 @@ pub mod ntstatus {
     pub const TOO_MANY_LINKS: i32 = 0xC000_0265_u32 as i32;
     /// `STATUS_MEDIA_WRITE_PROTECTED`: the volume is mounted read-only.
     pub const MEDIA_WRITE_PROTECTED: i32 = 0xC000_00A2_u32 as i32;
+    /// `STATUS_FILE_CLOSED`: the handle's object was deleted or replaced.
+    pub const FILE_CLOSED: i32 = 0xC000_0128_u32 as i32;
+    /// `STATUS_NOT_SUPPORTED`: the requested operation is not supported.
+    pub const NOT_SUPPORTED: i32 = 0xC000_00BB_u32 as i32;
 }
 
 /// The Windows `REPARSE_DATA_BUFFER` for an EROFS symlink, and what the
@@ -1886,9 +2115,10 @@ mod winfsp_adapter {
     use std::sync::{Mutex, OnceLock};
     use widestring::U16CStr;
     use windows::Win32::Foundation::{
-        STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST,
+        STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_CLOSED, STATUS_INVALID_DEVICE_REQUEST,
         STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT,
-        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+        STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_OBJECT_PATH_NOT_FOUND,
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -2186,6 +2416,8 @@ mod winfsp_adapter {
         assert!(STATUS_IO_DEVICE_ERROR.0 == super::ntstatus::IO_DEVICE_ERROR);
         assert!(STATUS_FILE_CORRUPT_ERROR.0 == super::ntstatus::FILE_CORRUPT_ERROR);
         assert!(STATUS_MEDIA_WRITE_PROTECTED.0 == super::ntstatus::MEDIA_WRITE_PROTECTED);
+        assert!(STATUS_FILE_CLOSED.0 == super::ntstatus::FILE_CLOSED);
+        assert!(STATUS_NOT_SUPPORTED.0 == super::ntstatus::NOT_SUPPORTED);
     };
 
     /// Look up a path in the wrapped EROFS volume, mapping any failure
@@ -2199,16 +2431,13 @@ mod winfsp_adapter {
     ///
     /// `inode` is `None` when the open path is overlay-only (no
     /// underlay counterpart) — e.g. a freshly Created file or
-    /// CreatedDir. Read / write callbacks dispatch on `unix_path`
-    /// against the overlay first; on Miss they consult the underlay
-    /// via the cached `inode`.
+    /// CreatedDir. Read / write callbacks resolve the object through
+    /// `handle` (identity + current path after rename); on Miss they
+    /// consult the underlay via the cached `inode`.
     pub struct ErofsFileContext {
-        pub unix_path: String,
+        pub handle: super::OpenHandle,
         pub inode: Mutex<Option<Inode>>,
         pub is_dir: bool,
-        /// True if this open handle has been marked for delete via
-        /// `set_delete`. The actual tombstone is staged in `cleanup`.
-        pub pending_delete: Mutex<bool>,
     }
 
     /// Filesystem-wide state shared across all WinFsp callbacks.
@@ -2265,6 +2494,15 @@ mod winfsp_adapter {
             } else {
                 Ok(())
             }
+        }
+
+        /// Current path of a handle's object, validated against the
+        /// object identity it was opened on. A stale handle (its object
+        /// was deleted or replaced) gets `STATUS_FILE_CLOSED`.
+        fn handle_path(&self, context: &ErofsFileContext) -> FspResult<String> {
+            self.mount.handle_path(&context.handle).map_err(|status| {
+                winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
+            })
         }
 
         /// Resolve a path's full content for the write callback. Looks
@@ -2354,16 +2592,18 @@ mod winfsp_adapter {
         ) -> FspResult<Self::FileContext> {
             let unix_path = winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
             let read_only = self.is_read_only();
+            let handle = self.mount.open_handle(&unix_path).map_err(|status| {
+                winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
+            })?;
             match self.mount.overlay.lookup(&unix_path) {
                 OverlayLookup::Deleted => Err(STATUS_OBJECT_NAME_NOT_FOUND.into()),
                 OverlayLookup::Hit(entry) => {
                     let is_dir = entry.is_dir();
                     populate_overlay_file_info(&entry, file_info.as_mut(), read_only);
                     Ok(ErofsFileContext {
-                        unix_path,
+                        handle,
                         is_dir,
                         inode: Mutex::new(None),
-                        pending_delete: Mutex::new(false),
                     })
                 }
                 OverlayLookup::Miss => {
@@ -2371,17 +2611,16 @@ mod winfsp_adapter {
                     populate_file_info(&inode, file_info.as_mut(), read_only);
                     let is_dir = inode.is_dir();
                     Ok(ErofsFileContext {
-                        unix_path,
+                        handle,
                         is_dir,
                         inode: Mutex::new(Some(inode)),
-                        pending_delete: Mutex::new(false),
                     })
                 }
             }
         }
 
-        fn close(&self, _context: Self::FileContext) {
-            // Plain owned data — nothing to release.
+        fn close(&self, context: Self::FileContext) {
+            self.mount.close_handle(&context.handle);
         }
 
         fn get_file_info(
@@ -2390,9 +2629,10 @@ mod winfsp_adapter {
             file_info: &mut FileInfo,
         ) -> FspResult<()> {
             let read_only = self.is_read_only();
+            let path = self.handle_path(context)?;
             // Overlay precedence — a write between open and stat must
             // surface the new size / mtime.
-            match self.mount.overlay.lookup(&context.unix_path) {
+            match self.mount.overlay.lookup(&path) {
                 OverlayLookup::Hit(entry) => {
                     populate_overlay_file_info(&entry, file_info, read_only);
                     Ok(())
@@ -2423,9 +2663,10 @@ mod winfsp_adapter {
             if context.is_dir {
                 return Err(STATUS_INVALID_DEVICE_REQUEST.into());
             }
+            let path = self.handle_path(context)?;
             // Overlay-first dispatch: a Hit means the user wrote /
             // created this file, the underlay is bypassed entirely.
-            if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&context.unix_path) {
+            if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&path) {
                 let content = match entry.content() {
                     Some(c) => c,
                     None => return Err(STATUS_INVALID_DEVICE_REQUEST.into()),
@@ -2439,7 +2680,7 @@ mod winfsp_adapter {
                 buffer[..take].copy_from_slice(&content[offset as usize..offset as usize + take]);
                 return Ok(take as u32);
             }
-            if let OverlayLookup::Deleted = self.mount.overlay.lookup(&context.unix_path) {
+            if let OverlayLookup::Deleted = self.mount.overlay.lookup(&path) {
                 return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
             }
             let guard = context.inode.lock().unwrap();
@@ -2470,6 +2711,7 @@ mod winfsp_adapter {
                 return Err(STATUS_NOT_A_DIRECTORY.into());
             }
             let read_only = self.is_read_only();
+            let path = self.handle_path(context)?;
 
             // Build the merged listing: underlay entries first, with
             // overlay-tombstoned names filtered out, then overlay-only
@@ -2482,13 +2724,10 @@ mod winfsp_adapter {
             // 1. Build the underlay child set.
             let underlay_inode = context.inode.lock().unwrap().clone();
             let mut underlay_pairs: Vec<(String, Inode)> = match underlay_inode.as_ref() {
-                Some(inode) => super::underlay_children(
-                    self.fs(),
-                    &self.mount.overlay,
-                    inode,
-                    &context.unix_path,
-                )
-                .map_err(err_to_status)?,
+                Some(inode) => {
+                    super::underlay_children(self.fs(), &self.mount.overlay, inode, &path)
+                        .map_err(err_to_status)?
+                }
                 None => Vec::new(),
             };
 
@@ -2496,7 +2735,7 @@ mod winfsp_adapter {
             let mut overlay_pairs: Vec<(String, OverlayEntry)> = Vec::new();
             let mut underlay_names: BTreeSet<String> =
                 underlay_pairs.iter().map(|(n, _)| n.clone()).collect();
-            for (leaf, entry) in self.mount.overlay.iter_dir(&context.unix_path) {
+            for (leaf, entry) in self.mount.overlay.iter_dir(&path) {
                 if entry.is_deleted() {
                     continue;
                 }
@@ -2599,11 +2838,33 @@ mod winfsp_adapter {
 
         fn get_reparse_point(
             &self,
-            _context: &Self::FileContext,
-            file_name: &U16CStr,
+            context: &Self::FileContext,
+            _file_name: &U16CStr,
             buffer: &mut [u8],
         ) -> FspResult<u64> {
-            self.get_reparse_point_by_path(file_name, buffer)
+            let path = self.handle_path(context)?;
+            let written = self
+                .mount
+                .reparse_point_path(&path, buffer)
+                .map_err(|status| {
+                    winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
+                })?;
+            Ok(written as u64)
+        }
+
+        fn get_security(
+            &self,
+            _context: &Self::FileContext,
+            security_descriptor: Option<&mut [c_void]>,
+        ) -> FspResult<u64> {
+            // Same effective descriptor `get_security_by_name` reports:
+            // EROFS carries no Windows ACLs, so every object serves the
+            // mount-wide descriptor.
+            let descriptor = mount_security_descriptor();
+            let out = security_descriptor.map(|buffer| unsafe {
+                std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), buffer.len())
+            });
+            Ok(write_security_descriptor(descriptor, out))
         }
 
         fn set_security(
@@ -2612,9 +2873,10 @@ mod winfsp_adapter {
             _security_information: u32,
             _modification_descriptor: ModificationDescriptor,
         ) -> FspResult<()> {
-            // Pretend success so apps that always set security on open
-            // (Office, etc.) don't error out. We don't synthesise SDs.
-            Ok(())
+            // The overlay stages files, not Windows ACLs: an accepted
+            // change would be silently discarded, so report that it is
+            // not supported instead of claiming success (#136).
+            Err(STATUS_NOT_SUPPORTED.into())
         }
 
         // -----------------------------------------------------------------
@@ -2650,31 +2912,19 @@ mod winfsp_adapter {
                 };
                 winfsp::FspError::from(status)
             })?;
-            if is_dir {
-                let entry = match self.mount.overlay.lookup(&unix_path) {
-                    OverlayLookup::Hit(e) => e,
-                    _ => return Err(STATUS_INVALID_DEVICE_REQUEST.into()),
-                };
-                populate_overlay_file_info(&entry, file_info.as_mut(), read_only);
-                Ok(ErofsFileContext {
-                    unix_path,
-                    is_dir: true,
-                    inode: Mutex::new(None),
-                    pending_delete: Mutex::new(false),
-                })
-            } else {
-                let entry = match self.mount.overlay.lookup(&unix_path) {
-                    OverlayLookup::Hit(e) => e,
-                    _ => return Err(STATUS_INVALID_DEVICE_REQUEST.into()),
-                };
-                populate_overlay_file_info(&entry, file_info.as_mut(), read_only);
-                Ok(ErofsFileContext {
-                    unix_path,
-                    is_dir: false,
-                    inode: Mutex::new(None),
-                    pending_delete: Mutex::new(false),
-                })
-            }
+            let handle = self.mount.open_handle(&unix_path).map_err(|status| {
+                winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
+            })?;
+            let entry = match self.mount.overlay.lookup(&unix_path) {
+                OverlayLookup::Hit(e) => e,
+                _ => return Err(STATUS_INVALID_DEVICE_REQUEST.into()),
+            };
+            populate_overlay_file_info(&entry, file_info.as_mut(), read_only);
+            Ok(ErofsFileContext {
+                handle,
+                is_dir,
+                inode: Mutex::new(None),
+            })
         }
 
         fn write(
@@ -2698,7 +2948,8 @@ mod winfsp_adapter {
             // overlapping concurrent writes to the same path could lose
             // one of them. WinFsp's per-handle dispatch makes this
             // unlikely in practice (one handle = sequential writes).
-            let (mut content, mode) = self.read_full(&context.unix_path)?;
+            let path = self.handle_path(context)?;
+            let (mut content, mode) = self.read_full(&path)?;
             let effective_offset = if write_to_eof {
                 content.len() as u64
             } else {
@@ -2719,10 +2970,8 @@ mod winfsp_adapter {
                 let take = ((cur_size - effective_offset) as usize).min(buffer.len());
                 content[effective_offset as usize..effective_offset as usize + take]
                     .copy_from_slice(&buffer[..take]);
-                self.mount
-                    .overlay
-                    .write_file(&context.unix_path, content, mode);
-                if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&context.unix_path) {
+                self.mount.overlay.write_file(&path, content, mode);
+                if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&path) {
                     populate_overlay_file_info(&entry, file_info, self.is_read_only());
                 }
                 return Ok(take as u32);
@@ -2733,10 +2982,8 @@ mod winfsp_adapter {
             }
             content[effective_offset as usize..effective_offset as usize + buffer.len()]
                 .copy_from_slice(buffer);
-            self.mount
-                .overlay
-                .write_file(&context.unix_path, content, mode);
-            if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&context.unix_path) {
+            self.mount.overlay.write_file(&path, content, mode);
+            if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&path) {
                 populate_overlay_file_info(&entry, file_info, self.is_read_only());
             }
             Ok(buffer.len() as u32)
@@ -2753,12 +3000,11 @@ mod winfsp_adapter {
             if context.is_dir {
                 return Err(STATUS_INVALID_DEVICE_REQUEST.into());
             }
-            let (mut content, mode) = self.read_full(&context.unix_path)?;
+            let path = self.handle_path(context)?;
+            let (mut content, mode) = self.read_full(&path)?;
             crate::overlay::resize_content(&mut content, new_size).map_err(|_| STATUS_DISK_FULL)?;
-            self.mount
-                .overlay
-                .write_file(&context.unix_path, content, mode);
-            if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&context.unix_path) {
+            self.mount.overlay.write_file(&path, content, mode);
+            if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&path) {
                 populate_overlay_file_info(&entry, file_info, self.is_read_only());
             }
             Ok(())
@@ -2773,13 +3019,14 @@ mod winfsp_adapter {
             _extra_buffer: Option<&[u8]>,
             file_info: &mut FileInfo,
         ) -> FspResult<()> {
-            let allocated = self
-                .mount
-                .overwrite_path(&context.unix_path, allocation_size)
-                .map_err(|status| {
-                    winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
-                })?;
-            if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&context.unix_path) {
+            let path = self.handle_path(context)?;
+            let allocated =
+                self.mount
+                    .overwrite_path(&path, allocation_size)
+                    .map_err(|status| {
+                        winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
+                    })?;
+            if let OverlayLookup::Hit(entry) = self.mount.overlay.lookup(&path) {
                 populate_overlay_file_info(&entry, file_info, self.is_read_only());
                 file_info.allocation_size = allocated;
             }
@@ -2788,13 +3035,13 @@ mod winfsp_adapter {
 
         fn rename(
             &self,
-            _context: &Self::FileContext,
-            file_name: &U16CStr,
+            context: &Self::FileContext,
+            _file_name: &U16CStr,
             new_file_name: &U16CStr,
             replace_if_exists: bool,
         ) -> FspResult<()> {
             self.ensure_writable()?;
-            let from = winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let from = self.handle_path(context)?;
             let to = winpath_to_unix(new_file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
             self.mount
                 .rename_path(&from, &to, replace_if_exists)
@@ -2821,13 +3068,20 @@ mod winfsp_adapter {
             delete_file: bool,
         ) -> FspResult<()> {
             self.ensure_writable()?;
-            *context.pending_delete.lock().unwrap() = delete_file;
-            Ok(())
+            self.mount
+                .handle_set_delete(&context.handle, delete_file)
+                .map_err(|status| {
+                    winfsp::FspError::from(windows::Win32::Foundation::NTSTATUS(status))
+                })
         }
 
-        fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, _flags: u32) {
-            if !self.is_read_only() && *context.pending_delete.lock().unwrap() {
-                self.mount.overlay.delete(&context.unix_path);
+        fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+            if !self.is_read_only() {
+                // FspCleanupDelete is bit 0. Cleanup cannot report an error,
+                // so a stale handle is simply not deleted through.
+                let _ = self
+                    .mount
+                    .handle_cleanup(&context.handle, (flags & 0x01) != 0);
             }
         }
 
@@ -2856,7 +3110,8 @@ mod winfsp_adapter {
             // Populate `file_info` with whatever we currently know so
             // the caller's stat snapshot stays consistent.
             let read_only = self.is_read_only();
-            match self.mount.overlay.lookup(&_context.unix_path) {
+            let path = self.handle_path(_context)?;
+            match self.mount.overlay.lookup(&path) {
                 OverlayLookup::Hit(entry) => {
                     populate_overlay_file_info(&entry, file_info, read_only);
                 }
