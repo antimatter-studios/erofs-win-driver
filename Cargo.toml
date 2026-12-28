@@ -61,6 +61,8 @@ tempfile = "3"
 # itself in 0.13.0; the fork is upstream's release plus one fix that
 # lets the guard-strategy constants compile for *-pc-windows-gnullvm.
 winfsp = { path = "../winfsp-rs/winfsp", features = ["delayload", "system"], optional = true, default-features = false }
+# Not optional: scratch-output replacement preserves the destination DACL
+# on Windows even in builds without the `mount` feature.
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -68,7 +70,7 @@ windows = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
-], optional = true }
+] }
 winfsp-sys = { path = "../winfsp-rs/winfsp-sys", optional = true }
 widestring = { version = "1", optional = true }
 
@@ -82,7 +84,7 @@ default = []
 # Enables the `mount` subcommand (WinFsp driver). Active only on Windows
 # — on other targets the deps don't resolve and the cfg-gated code is
 # absent.
-mount = ["dep:winfsp", "dep:winfsp-sys", "dep:windows", "dep:widestring"]
+mount = ["dep:winfsp", "dep:winfsp-sys", "dep:widestring"]
 # Enables the `service` subcommand (Windows Service variant of the
 # auto-mount watcher). Forwards to winfsp-fs-skeleton's `service`
 # feature, which pulls in `windows-service` for the SCM dispatcher.

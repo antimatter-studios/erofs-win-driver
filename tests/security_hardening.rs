@@ -89,6 +89,32 @@ fn the_winfsp_dll_is_preloaded_by_full_path_before_winfsp_initializes() {
     );
 }
 
+/// Replacing a scratch output used to create the temporary file with the
+/// directory's inherited permissions and set only `fs::Permissions` on it, so
+/// on Windows a destination with a restricted DACL lost it across a rebuild
+/// or sidecar write. The Windows regression test lives in `src/replace_file.rs`;
+/// this guard makes the missing implementation fail on every host.
+#[test]
+fn a_replaced_output_preserves_its_windows_dacl() {
+    let source = read("src/replace_file.rs");
+    assert!(
+        source.contains("GetNamedSecurityInfoW") || source.contains("GetFileSecurityW"),
+        "src/replace_file.rs must capture the destination's Windows security descriptor"
+    );
+    assert!(
+        source.contains("SetSecurityInfo") || source.contains("SetNamedSecurityInfoW"),
+        "src/replace_file.rs must apply the captured DACL to the replacement"
+    );
+    assert!(
+        source.contains("SECURITY_ATTRIBUTES"),
+        "the temporary file must be created with the protected DACL, not inherit the directory's"
+    );
+    assert!(
+        source.contains("PROTECTED_DACL_SECURITY_INFORMATION"),
+        "the replacement must preserve whether the destination DACL is protected"
+    );
+}
+
 #[test]
 fn mounted_paths_report_a_security_descriptor_that_limits_writes() {
     let source = read("src/mount.rs");
