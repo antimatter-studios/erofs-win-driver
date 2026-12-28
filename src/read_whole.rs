@@ -12,6 +12,11 @@ use fs_erofs::{Error, Filesystem, Inode, Result};
 /// The first read, and the least the buffer grows by.
 const FIRST_READ: usize = 1 << 20;
 
+/// The most bytes one whole-file read (or one staged tree) may hold. A
+/// sparse or malicious image can declare more than a SYSTEM mount helper
+/// should allocate; the read path is bounded so it fails cleanly instead.
+pub(crate) const MAX_READ_WHOLE_BYTES: u64 = 64 << 20;
+
 /// Read all of `inode`'s content.
 ///
 /// The buffer at most doubles with each read that succeeds, so it never
@@ -20,8 +25,12 @@ const FIRST_READ: usize = 1 << 20;
 /// # Errors
 ///
 /// Whatever [`Filesystem::read_file`] returns; `BadInode` for a size no
-/// buffer can hold; and an out-of-memory I/O error when the allocator refuses.
+/// buffer can hold or one over [`MAX_READ_WHOLE_BYTES`]; and an
+/// out-of-memory I/O error when the allocator refuses.
 pub fn read_whole(fs: &Filesystem, inode: &Inode) -> Result<Vec<u8>> {
+    if inode.size > MAX_READ_WHOLE_BYTES {
+        return Err(Error::BadInode("file is larger than the read limit"));
+    }
     let size = usize::try_from(inode.size)
         .ok()
         .filter(|&size| isize::try_from(size).is_ok())

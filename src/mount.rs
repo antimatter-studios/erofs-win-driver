@@ -31,7 +31,7 @@ use winfsp_fs_skeleton::device::{BlockSource, FileSource};
 use winfsp_fs_skeleton::partition;
 
 use crate::overlay::{normalize_path, Overlay, OverlayEntry, OverlayLookup};
-use crate::read_whole::read_whole;
+use crate::read_whole::{read_whole, MAX_READ_WHOLE_BYTES};
 use crate::replace_file::{check_replaceable, replace_file_with};
 
 /// A `BlockRead` shim that:
@@ -662,7 +662,16 @@ impl Mount {
         // Plan the underlay part of the subtree before touching the
         // overlay, while source lookups still see the pre-rename tree.
         let mut staged: Vec<(String, StagedNode)> = Vec::new();
-        collect_underlay_subtree(&self.fs, &self.overlay, &from_key, "", &mut staged)?;
+        let mut guard = TreeGuard::new();
+        collect_underlay_subtree(
+            &self.fs,
+            &self.overlay,
+            &from_key,
+            "",
+            0,
+            &mut guard,
+            &mut staged,
+        )?;
 
         self.overlay.rename_tree(&from_key, &to_key)?;
         if dest_exists {
@@ -876,6 +885,62 @@ fn inode_mtime(inode: &fs_erofs::Inode) -> (u64, u32) {
     (inode.mtime, inode.mtime_nsec)
 }
 
+/// Caps for walking an untrusted image tree in the SYSTEM mount helper.
+/// A cycle, an unbounded chain, a huge directory or a sparse inode must end
+/// in a corrupt-image error, not a stack overflow or an out-of-memory abort.
+const MAX_TREE_DEPTH: usize = 128;
+const MAX_TREE_ENTRIES: usize = 100_000;
+const MAX_TREE_BYTES: u64 = MAX_READ_WHOLE_BYTES;
+const CORRUPT_TREE_DEPTH: &str = "corrupt underlay tree: directory depth exceeds limit";
+const CORRUPT_TREE_ENTRIES: &str = "corrupt underlay tree: entry count exceeds limit";
+const CORRUPT_TREE_BYTES: &str = "corrupt underlay tree: staged bytes exceed limit";
+const CORRUPT_TREE_CYCLE: &str =
+    "corrupt underlay tree: directory cycle or repeated directory inode";
+
+struct TreeGuard {
+    seen_dirs: std::collections::HashSet<u64>,
+    entries: usize,
+    bytes: u64,
+}
+
+impl TreeGuard {
+    fn new() -> Self {
+        Self {
+            seen_dirs: std::collections::HashSet::new(),
+            entries: 0,
+            bytes: 0,
+        }
+    }
+
+    fn enter(&mut self, depth: usize) -> std::result::Result<(), &'static str> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(CORRUPT_TREE_DEPTH);
+        }
+        self.entries = self
+            .entries
+            .checked_add(1)
+            .filter(|&entries| entries <= MAX_TREE_ENTRIES)
+            .ok_or(CORRUPT_TREE_ENTRIES)?;
+        Ok(())
+    }
+
+    fn enter_dir(&mut self, inode: &fs_erofs::Inode) -> std::result::Result<(), &'static str> {
+        if !self.seen_dirs.insert(inode.nid) {
+            return Err(CORRUPT_TREE_CYCLE);
+        }
+        Ok(())
+    }
+
+    fn add_bytes(&mut self, bytes: u64) -> std::result::Result<(), &'static str> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .filter(|&bytes| bytes <= MAX_TREE_BYTES)
+            .ok_or(CORRUPT_TREE_BYTES)?;
+        Ok(())
+    }
+}
+
 /// Collect the visible underlay subtree at `path` into `out` as
 /// `(relative path, node)` pairs. Overlay entries at a path are skipped
 /// because `Overlay::rename_tree` moves them as part of the rename;
@@ -885,8 +950,11 @@ fn collect_underlay_subtree(
     overlay: &Overlay,
     path: &str,
     rel: &str,
+    depth: usize,
+    guard: &mut TreeGuard,
     out: &mut Vec<(String, StagedNode)>,
 ) -> std::result::Result<(), &'static str> {
+    guard.enter(depth)?;
     match overlay.lookup(path) {
         OverlayLookup::Deleted | OverlayLookup::Hit(_) => return Ok(()),
         OverlayLookup::Miss => {}
@@ -897,6 +965,7 @@ fn collect_underlay_subtree(
         Err(_) => return Err("rename: underlay lookup error"),
     };
     if inode.is_dir() {
+        guard.enter_dir(&inode)?;
         out.push((
             rel.to_string(),
             StagedNode::Dir {
@@ -921,11 +990,12 @@ fn collect_underlay_subtree(
             } else {
                 format!("{rel}/{name}")
             };
-            collect_underlay_subtree(fs, overlay, &child_path, &child_rel, out)?;
+            collect_underlay_subtree(fs, overlay, &child_path, &child_rel, depth + 1, guard, out)?;
         }
         return Ok(());
     }
     if inode.is_regular_file() {
+        guard.add_bytes(inode.size)?;
         let content = read_whole(fs, &inode).map_err(|_| "rename: underlay read error")?;
         out.push((
             rel.to_string(),
@@ -949,6 +1019,23 @@ fn tombstone_underlay_prefix(
     overlay: &Overlay,
     path: &str,
 ) -> std::result::Result<(), &'static str> {
+    let mut guard = TreeGuard::new();
+    let mut to_hide = Vec::new();
+    collect_underlay_tombstones(fs, path, 0, &mut guard, &mut to_hide)?;
+    for child_path in to_hide {
+        overlay.hide_underlay(&child_path);
+    }
+    Ok(())
+}
+
+fn collect_underlay_tombstones(
+    fs: &Filesystem,
+    path: &str,
+    depth: usize,
+    guard: &mut TreeGuard,
+    out: &mut Vec<String>,
+) -> std::result::Result<(), &'static str> {
+    guard.enter(depth)?;
     let inode = match fs.lookup_path(path) {
         Ok(inode) => inode,
         Err(fs_erofs::Error::NotFound) => return Ok(()),
@@ -957,6 +1044,7 @@ fn tombstone_underlay_prefix(
     if !inode.is_dir() {
         return Ok(());
     }
+    guard.enter_dir(&inode)?;
     let children = fs
         .read_dir(&inode)
         .map_err(|_| "rename: destination underlay directory read error")?;
@@ -969,8 +1057,8 @@ fn tombstone_underlay_prefix(
             Err(_) => continue,
         };
         let child_path = format!("{path}/{name}");
-        overlay.hide_underlay(&child_path);
-        tombstone_underlay_prefix(fs, overlay, &child_path)?;
+        out.push(child_path.clone());
+        collect_underlay_tombstones(fs, &child_path, depth + 1, guard, out)?;
     }
     Ok(())
 }
@@ -1213,7 +1301,10 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         overlay: &Overlay,
         path: &str,
         dict: &[fs_erofs::xattr::XattrLongPrefix],
+        depth: usize,
+        guard: &mut TreeGuard,
     ) -> Result<Option<Node<'a>>> {
+        let corrupt = |reason: &'static str| anyhow!("{reason} at {path}");
         // Overlay precedence at the path itself.
         match overlay.lookup(path) {
             OverlayLookup::Deleted => return Ok(None),
@@ -1222,6 +1313,8 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 mode,
                 mtime,
             }) => {
+                guard.enter(depth).map_err(corrupt)?;
+                guard.add_bytes(content.len() as u64).map_err(corrupt)?;
                 let (meta, xattrs) = staged_meta(fs, Some(path), false, (mtime, 0), dict)?;
                 return Ok(Some(Node::File {
                     mode,
@@ -1239,6 +1332,8 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 mtime_nsec,
                 origin,
             }) => {
+                guard.enter(depth).map_err(corrupt)?;
+                guard.add_bytes(content.len() as u64).map_err(corrupt)?;
                 let (meta, xattrs) =
                     staged_meta(fs, origin.as_deref(), false, (mtime, mtime_nsec), dict)?;
                 return Ok(Some(Node::File {
@@ -1257,6 +1352,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 origin,
                 ..
             }) => {
+                guard.enter(depth).map_err(corrupt)?;
                 let (meta, xattrs) =
                     staged_meta(fs, origin.as_deref(), true, (mtime, mtime_nsec), dict)?;
                 let mut entries: BTreeMap<String, Node> = BTreeMap::new();
@@ -1266,7 +1362,9 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                     } else {
                         format!("{path}/{leaf}")
                     };
-                    if let Some(node) = build_node(fs, overlay, &child_path, dict)? {
+                    if let Some(node) =
+                        build_node(fs, overlay, &child_path, dict, depth + 1, guard)?
+                    {
                         entries.insert(leaf, node);
                     }
                 }
@@ -1295,7 +1393,9 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             Err(fs_erofs::Error::NotFound) => return Ok(None),
             Err(e) => return Err(anyhow!("read underlay {path}: {e}")),
         };
+        guard.enter(depth).map_err(corrupt)?;
         if inode.is_dir() {
+            guard.enter_dir(&inode).map_err(corrupt)?;
             let meta = inode_meta(&inode);
             let xattrs = inode_xattrs(fs, &inode, path, dict)?;
             // Merge underlay children with overlay entries.
@@ -1325,7 +1425,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                     format!("{path}/{name}")
                 };
                 seen.insert(name.clone());
-                if let Some(node) = build_node(fs, overlay, &child_path, dict)? {
+                if let Some(node) = build_node(fs, overlay, &child_path, dict, depth + 1, guard)? {
                     entries.insert(name, node);
                 }
             }
@@ -1340,7 +1440,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
                 } else {
                     format!("{path}/{leaf}")
                 };
-                if let Some(node) = build_node(fs, overlay, &child_path, dict)? {
+                if let Some(node) = build_node(fs, overlay, &child_path, dict, depth + 1, guard)? {
                     entries.insert(leaf, node);
                 }
             }
@@ -1352,6 +1452,7 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
             }));
         }
         if inode.is_regular_file() {
+            guard.add_bytes(inode.size).map_err(corrupt)?;
             let meta = inode_meta(&inode);
             let xattrs = inode_xattrs(fs, &inode, path, dict)?;
             let mode = inode.mode;
@@ -1423,7 +1524,8 @@ pub fn rebuild_image(fs: &Filesystem, overlay: &Overlay, out_path: &Path) -> Res
         .xattr_prefix_dict()
         .map_err(|e| anyhow!("read underlay xattr prefix dictionary: {e}"))?
         .to_vec();
-    let root = build_node(fs, overlay, "/", &dict)?
+    let mut guard = TreeGuard::new();
+    let root = build_node(fs, overlay, "/", &dict, 0, &mut guard)?
         .ok_or_else(|| anyhow!("rebuild: root path resolved to None — empty tree?"))?;
     let blkszbits = (fs.superblock().block_size().trailing_zeros()) as u8;
     let options = BuildOptions {
