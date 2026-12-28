@@ -50,21 +50,16 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ----------------------------------------------------------------------------
-# Locate erofs.exe. Installed copy lives next to this script in Program Files;
-# fall back to PATH for dev runs.
+# Locate erofs.exe. It must live next to this script: the installed copy is
+# in Program Files, and a dev run copies the pair together. No PATH lookup, so
+# an elevated launch cannot run whichever erofs.exe PATH happens to name.
 # ----------------------------------------------------------------------------
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exeNextToScript = Join-Path $scriptDir 'erofs.exe'
+$erofsExe = Join-Path $scriptDir 'erofs.exe'
 
-if (Test-Path $exeNextToScript) {
-    $erofsExe = $exeNextToScript
-} else {
-    $cmd = Get-Command erofs.exe -ErrorAction SilentlyContinue
-    if (-not $cmd) {
-        Write-Error "erofs.exe not found next to this script ($scriptDir) or on PATH."
-        exit 1
-    }
-    $erofsExe = $cmd.Source
+if (-not (Test-Path -LiteralPath $erofsExe -PathType Leaf)) {
+    Write-Error "erofs.exe not found next to this script ($scriptDir)."
+    exit 1
 }
 
 # ----------------------------------------------------------------------------

@@ -136,7 +136,7 @@
          WinFsp.Launcher reads HKLM\SOFTWARE\WinFsp\Services\<class>\… to find
          out how to spawn FS-mount helpers. We register the `erofs-mount` class
          here so ErofsWatcher (and ad-hoc CLI users) can ask the launcher to
-         spawn the `mount %2 [drive %1]` invocation on demand (see CommandLine
+         spawn the `mount "%2" [drive %1]` invocation on demand (see CommandLine
          below for the literal template).
 
          CommandLine template:
@@ -180,7 +180,7 @@
           <RegistryValue
               Type="string"
               Name="CommandLine"
-              Value="mount %2 --drive %1 --part %3" />
+              Value="mount &quot;%2&quot; --drive %1 --part %3" />
           <RegistryValue
               Type="string"
               Name="WorkDirectory"
@@ -235,7 +235,7 @@
         <RegistryKey Root="HKCR" Key="SystemFileAssociations\.img\shell\MountAsErofs\command">
           <RegistryValue
               Type="string"
-              Value="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Mount-Erofs.ps1&quot; &quot;%1&quot;"
+              Value="[WindowsFolder]System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Mount-Erofs.ps1&quot; &quot;%1&quot;"
               KeyPath="yes" />
         </RegistryKey>
       </Component>
@@ -256,8 +256,8 @@
             Id="MountImgShortcut"
             Name="Mount erofs image..."
             Description="Pick an erofs .img file and mount it as a Windows drive letter."
-            Target="powershell.exe"
-            Arguments="-NoExit -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Mount-Erofs.ps1&quot;"
+            Target="[WindowsFolder]System32\WindowsPowerShell\v1.0\powershell.exe"
+            Arguments="-NoProfile -NoExit -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Mount-Erofs.ps1&quot;"
             WorkingDirectory="INSTALLFOLDER"
             Icon="erofsIcon.exe"
             IconIndex="0" />

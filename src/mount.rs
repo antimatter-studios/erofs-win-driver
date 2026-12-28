@@ -2130,10 +2130,10 @@ mod winfsp_adapter {
     use std::sync::{Mutex, OnceLock};
     use widestring::U16CStr;
     use windows::Win32::Foundation::{
-        STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_CLOSED, STATUS_INVALID_DEVICE_REQUEST,
-        STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_A_REPARSE_POINT,
-        STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
-        STATUS_OBJECT_PATH_NOT_FOUND,
+        STATUS_BUFFER_OVERFLOW, STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_CLOSED,
+        STATUS_INVALID_DEVICE_REQUEST, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY,
+        STATUS_NOT_A_REPARSE_POINT, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
+        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
@@ -2575,8 +2575,13 @@ mod winfsp_adapter {
             &self,
             file_name: &U16CStr,
             security_descriptor: Option<&mut [c_void]>,
-            _resolve_reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+            resolve_reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
         ) -> FspResult<FileSecurity> {
+            // A path component that is a reparse point must be reported
+            // through the resolver so WinFsp can resolve it before lookup.
+            if let Some(security) = resolve_reparse(file_name) {
+                return Ok(security);
+            }
             let unix_path = winpath_to_unix(file_name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
             // Overlay-first lookup: a `Deleted` tombstone hides any
             // underlay file, and an underlay symlink reports
@@ -2591,6 +2596,9 @@ mod winfsp_adapter {
             let out = security_descriptor.map(|buffer| unsafe {
                 std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), buffer.len())
             });
+            if out.as_ref().is_some_and(|b| b.len() < descriptor.len()) {
+                return Err(STATUS_BUFFER_OVERFLOW.into());
+            }
             Ok(FileSecurity {
                 reparse: sec.reparse,
                 sz_security_descriptor: write_security_descriptor(descriptor, out),
@@ -2879,6 +2887,9 @@ mod winfsp_adapter {
             let out = security_descriptor.map(|buffer| unsafe {
                 std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), buffer.len())
             });
+            if out.as_ref().is_some_and(|b| b.len() < descriptor.len()) {
+                return Err(STATUS_BUFFER_OVERFLOW.into());
+            }
             Ok(write_security_descriptor(descriptor, out))
         }
 
@@ -3188,6 +3199,8 @@ mod winfsp_adapter {
             .case_sensitive_search(true)
             .case_preserved_names(true)
             .unicode_on_disk(true)
+            .persistent_acls(true)
+            .reparse_points(true)
             .filesystem_name("erofs")
             // The volume's own, so Windows never takes two volumes for one.
             .volume_serial_number(winfsp_fs_skeleton::translate::volume_serial(
