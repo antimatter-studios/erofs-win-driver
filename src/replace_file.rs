@@ -301,6 +301,146 @@ mod tests {
     }
 
     /// Only an output that replaces a file takes its mode from one.
+    /// On Windows a destination's DACL is not part of `fs::Permissions`, so
+    /// the old replacement inherited the directory's DACL instead. The
+    /// destination here has a restricted protected DACL inside a permissive
+    /// directory, and must still have it after replacement.
+    #[cfg(all(windows, feature = "mount"))]
+    #[test]
+    fn a_restricted_dacl_destination_keeps_its_dacl_across_replacement() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LocalFree, BOOL, ERROR_SUCCESS, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+            SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        };
+        use windows::Win32::Security::{
+            GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+
+        fn wide(path: &Path) -> Vec<u16> {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        fn set_dacl(path: &Path, sddl: &str) {
+            let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl_wide.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    None,
+                )
+            }
+            .expect("parse SDDL");
+            let mut present = BOOL(0);
+            let mut acl: *mut ACL = std::ptr::null_mut();
+            let mut defaulted = BOOL(0);
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted)
+            }
+            .expect("read DACL from SDDL");
+            let path_wide = wide(path);
+            let err = unsafe {
+                SetNamedSecurityInfoW(
+                    PCWSTR(path_wide.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(acl as *const ACL),
+                    None,
+                )
+            };
+            assert_eq!(
+                err, ERROR_SUCCESS,
+                "SetNamedSecurityInfoW failed: {}",
+                err.0
+            );
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            }
+        }
+
+        fn dacl_sddl(path: &Path) -> String {
+            let path_wide = wide(path);
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            let err = unsafe {
+                GetNamedSecurityInfoW(
+                    PCWSTR(path_wide.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut descriptor,
+                )
+            };
+            assert_eq!(
+                err, ERROR_SUCCESS,
+                "GetNamedSecurityInfoW failed: {}",
+                err.0
+            );
+            let mut text = windows::core::PWSTR(std::ptr::null_mut());
+            unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    descriptor,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut text,
+                    None,
+                )
+            }
+            .expect("convert DACL to SDDL");
+            let mut len = 0usize;
+            unsafe {
+                while *text.0.add(len) != 0 {
+                    len += 1;
+                }
+            }
+            let sddl = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text.0, len) });
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            }
+            sddl
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // The directory is permissive: a new file that inherits from it is
+        // writable by Everyone.
+        set_dacl(dir.path(), "D:P(A;OICI;FA;;;WD)");
+        let output = dir.path().join("output");
+        fs::write(&output, b"earlier").unwrap();
+        // The destination is restricted: owner full control, Everyone read.
+        set_dacl(&output, "D:P(A;;FA;;;OW)(A;;GRGX;;;WD)");
+
+        replace_with(&output, |file| file.write_all(b"new"), || Ok(())).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"new");
+        let after = dacl_sddl(&output);
+        assert!(
+            after.contains("D:P(A;;FA;;;OW)(A;;GRGX;;;WD)"),
+            "the destination's protected DACL was not preserved: {after}"
+        );
+
+        // A new output in the same permissive directory is owner-only too.
+        let fresh = dir.path().join("fresh");
+        replace_with(&fresh, |file| file.write_all(b"private"), || Ok(())).unwrap();
+        let fresh_sddl = dacl_sddl(&fresh);
+        assert!(
+            fresh_sddl.contains("D:P(A;;FA;;;OW)"),
+            "a new output inherited permissions from the directory: {fresh_sddl}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_first_output_has_the_default_mode() {
