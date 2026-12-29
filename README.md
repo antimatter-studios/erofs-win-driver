@@ -113,7 +113,7 @@ A `<PATH>` that cannot be written is refused before anything is mounted. If the 
 
 The right-click verb invokes [`installer/Mount-Erofs.ps1`](./installer/Mount-Erofs.ps1) which takes a `-ReadOnly` switch. To force the verb itself read-only, edit `HKCR\SystemFileAssociations\.img\shell\MountAsErofs\command` to add `-ReadOnly` to the script invocation.
 
-To force every auto-mount through `ErofsWatcher` to be read-only, edit `HKLM\SOFTWARE\WOW6432Node\WinFsp\Services\erofs-mount\CommandLine` (32-bit registry view) and append ` --ro` to the default `mount "%2" --drive %1 --part %3` template.
+To force every auto-mount through `ErofsWatcher` to be read-only, edit `HKLM\SOFTWARE\WOW6432Node\WinFsp\Services\erofs-mount\CommandLine` (32-bit registry view) and append ` --ro` to the default `mount %2 --drive %1 --part %3` template. WinFsp.Launcher quotes each substituted template argument itself, so the template must not quote `%2`.
 
 ### What the driver can read
 

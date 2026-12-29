@@ -136,8 +136,13 @@
          WinFsp.Launcher reads HKLM\SOFTWARE\WinFsp\Services\<class>\… to find
          out how to spawn FS-mount helpers. We register the `erofs-mount` class
          here so ErofsWatcher (and ad-hoc CLI users) can ask the launcher to
-         spawn the `mount "%2" [drive %1]` invocation on demand (see CommandLine
+         spawn the `mount %2 [drive %1]` invocation on demand (see CommandLine
          below for the literal template).
+
+         WinFsp.Launcher wraps every substituted template argument in double
+         quotes itself, so the template must not add its own quotes around
+         `%2`: `"%2"` becomes `""<path>""` and a path containing spaces is
+         split into several arguments (#140).
 
          CommandLine template:
            %1 -> drive letter argument
@@ -180,7 +185,7 @@
           <RegistryValue
               Type="string"
               Name="CommandLine"
-              Value="mount &quot;%2&quot; --drive %1 --part %3" />
+              Value="mount %2 --drive %1 --part %3" />
           <RegistryValue
               Type="string"
               Name="WorkDirectory"

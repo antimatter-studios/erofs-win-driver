@@ -9,5 +9,5 @@
   verb and Start Menu shortcut invoke Windows PowerShell by its installed
   full path with `-NoProfile`, and `Mount-Erofs.ps1` requires `erofs.exe`
   beside the script instead of falling back to PATH.
-- **The launcher command line quotes the device path.** The WinFsp.Launcher
-  `erofs-mount` template is `mount "%2" --drive %1 --part %3`.
+- **The launcher command line leaves device-path quoting to WinFsp.** The
+  WinFsp.Launcher `erofs-mount` template is `mount %2 --drive %1 --part %3`.
