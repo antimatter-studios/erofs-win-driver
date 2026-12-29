@@ -127,11 +127,16 @@ fn winfsp_record_checksum_cannot_be_empty() {
 }
 
 #[test]
-fn launcher_command_line_quotes_the_device_path() {
+fn launcher_command_line_leaves_device_path_quoting_to_winfsp() {
     let product = read("installer/Product.wxs");
     let command = registry_value(&product, "CommandLine");
+    assert_eq!(
+        command, "mount %2 --drive %1 --part %3",
+        "WinFsp.Launcher quotes each substituted template argument itself; quoting %2 in the \
+         template double-quotes a spaced device path and splits it: {command}"
+    );
     assert!(
-        command.contains("&quot;%2&quot;"),
-        "the launcher CommandLine must quote the substituted device path: {command}"
+        !command.contains("&quot;%2&quot;"),
+        "the launcher CommandLine must not add quotes around %2: {command}"
     );
 }
