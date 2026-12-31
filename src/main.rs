@@ -221,3 +221,5 @@ fn cmd_mount(
         .with_write_mode(write_mode);
     m.run(drive)
 }
+
+// stack probe 2026-12-31: upper layer of a temporary two-layer push observation (#128).
