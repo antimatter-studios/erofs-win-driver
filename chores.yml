@@ -46,7 +46,7 @@ vars:
   # ref, and never a commit of an unmerged pull request, which GitHub may
   # drop. scripts/check-skeleton-pin.sh refuses the last in CI.
   SKELETON_URL: https://github.com/antimatter-studios/winfsp-fs-skeleton.git
-  SKELETON_REF: ff9e2f76abb516f28afd947547a5caec60448bb9
+  SKELETON_REF: v0.3.1
   # Pinned to a COMMIT, not a branch: upstream's 0.13.2, which our fork
   # now matches. It holds the gnullvm guard-strategy fix, and stops set_name
   # writing a NUL into directory entries, which made Explorer list a directory
