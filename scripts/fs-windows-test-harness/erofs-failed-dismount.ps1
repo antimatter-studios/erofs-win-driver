@@ -37,8 +37,21 @@ function Invoke-Case($case) {
     $dir = Join-Path $WorkDir $case.Name
     $outDir = Join-Path $dir 'out'
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    $copy = Join-Path $dir 'volume.img'
+    $store = Join-Path $dir 'store'
+    New-Item -ItemType Directory -Force -Path $store | Out-Null
+    $copy = Join-Path $store 'volume.img'
     Copy-Item -LiteralPath $Image -Destination $copy
+    $via = $null
+    $mount = $copy
+    if ($case.Break -eq 'image') {
+        # winfsp-fs-skeleton v0.3 opens a mounted image without
+        # FILE_SHARE_DELETE, so the open file cannot be renamed or deleted.
+        # Mount it through a junction and remove the junction instead: the
+        # path the driver reopens no longer resolves while the file stays open.
+        $via = Join-Path $dir 'via'
+        New-Item -ItemType Junction -Path $via -Target $store | Out-Null
+        $mount = Join-Path $via 'volume.img'
+    }
     $output = Join-Path $outDir 'output'
     $stdout = Join-Path $dir 'stdout.txt'
     $stderr = Join-Path $dir 'stderr.txt'
@@ -46,7 +59,7 @@ function Invoke-Case($case) {
 
     # cmd.exe redirects; it also gets the Ctrl-C, so its exit code is its own
     # and the driver's is read from the driver's process.
-    $line = "/d /s /c `"`"$Binary`" mount `"$copy`" --drive ${Drive}: $($case.Option) `"$output`" >`"$stdout`" 2>`"$stderr`"`""
+    $line = "/d /s /c `"`"$Binary`" mount `"$mount`" --drive ${Drive}: $($case.Option) `"$output`" >`"$stdout`" 2>`"$stderr`"`""
     $cmd = Start-Process -FilePath 'cmd.exe' -ArgumentList $line -WindowStyle Hidden -PassThru
     $null = $cmd.Handle
     try {
@@ -65,7 +78,10 @@ function Invoke-Case($case) {
         [IO.File]::WriteAllText("${root}added.txt", "staged`n")
         switch ($case.Break) {
             'output' { Remove-Item -Force -Recurse -LiteralPath $outDir }
-            'image'  { Rename-Item -LiteralPath $copy -NewName 'moved-away.img' }
+            'image'  {
+                & cmd.exe /d /c rmdir "$via"
+                if ($LASTEXITCODE -ne 0) { throw "the junction at $via could not be removed" }
+            }
         }
 
         $sender = Join-Path $PSScriptRoot 'send-ctrl-c.ps1'
@@ -90,6 +106,7 @@ function Invoke-Case($case) {
         Write-Output "ok $($case.Name): exit $code"
     } finally {
         if (-not $cmd.HasExited) { & taskkill.exe /T /F /PID $cmd.Id 2>&1 | Out-Null }
+        if ($null -ne $via -and (Test-Path -LiteralPath $via)) { & cmd.exe /d /c rmdir "$via" 2>&1 | Out-Null }
     }
 }
 
