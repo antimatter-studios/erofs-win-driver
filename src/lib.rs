@@ -14,3 +14,5 @@ pub mod probe;
 pub mod read_whole;
 mod replace_file;
 pub mod scratch_output;
+
+// stack probe 2026-12-31: lower layer, second push, of a temporary two-layer push observation (#128).
